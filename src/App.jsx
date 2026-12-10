@@ -1,3 +1,6 @@
+import { renderMarkdown } from "./lib/safeMarkdown";
+import { acquireScrollLock, releaseScrollLock } from "./lib/scrollLock";
+import { CONFIG, sortByDate, sortByPoints, streakMult, updateStreakPower, avg, avgWithMap, computePlacements, replayGames, calcPlayerDelta, calcDelta, getGamePlacementKey } from "../supabase/functions/_shared/leagueEngine.mjs";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -18,6 +21,7 @@ import historyCSS from "./styles/history.css?raw";
 import announcementCSS from "./styles/announcement.css?raw";
 import motionCSS from "./styles/motion.css?raw";
 import { HistoryRecords } from "./components/HistoryRecords";
+import { AccountAuthModal, GuestAccountPrompt, AccountWorkspace, SubmissionReviewPanel } from "./components/AccountFeatures";
 import { supabase } from "./supabaseClient";
 import {
   signInWithUsername,
@@ -27,34 +31,26 @@ import {
   createAccount,
   listProfiles,
   updateProfile,
+  deleteAccount,
+  listAuthorizationModel,
+  assignAuthzRole,
+  revokeAuthzRole,
+  setAuthzException,
+  reorderAuthorizationRoles,
+  listAuditLog,
+  listAuditActors,
+  restoreAuditChange,
+  saveAuthorizationRole,
+  listProfileRequests,
+  reviewProfileRequest,
+  listPublicPlayerCustomizations,
 } from "./authClient";
 
-const CONFIG = {
-  // ADMIN_PASSWORD removed (Phase 1) -- auth now goes through Supabase Auth via authClient.js.
-  STARTING_MMR: 1000,
-  STARTING_PTS: 0,
-  BASE_GAIN: 22,
-  BASE_LOSS: 12,
-  SCORE_WEIGHT: 1.4,
-  SCORE_EXP: 1.4,
-  ELO_DIVISOR: 250,
-  RANK_WEIGHT: 0.4,
-  RANK_DIVISOR: 5,
-  STREAK_POWER_SCALE: 3.0,
-  STREAK_WIN_MAX: 0.55,
-  STREAK_LOSS_MAX: 0.35,
-  STREAK_QUALITY_DECAY: 0.82,
-  STREAK_DECAY_THRESHOLD: 1.05,
-  STREAK_WINDOW: 8,
-  LOSS_HARSHNESS: 1.08,
-  ROLE_ALIGN_BONUS: 1.12,
-  MAX_PLACEMENTS_PER_MONTH: 3,
-  YELLOW_CARD_PTS: 5,
-  RED_CARD_PTS: 20,
-};
+
 
 const SYNC_DEBUG = true;
 const BACKUP_MIN_INTERVAL_MS = 10 * 60 * 1000;
+const PROFILE_ACCENT_COLORS = { amber: "#e8b84a", mint: "#7cd9a5", coral: "#e08a72", violet: "#a78bd9", sky: "#6fb8d9", gold: "#d4af37" };
 const BACKUP_RETENTION_DAYS = 30;
 const BACKUP_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const CLIENT_ID_KEY = "ft_client_id";
@@ -102,18 +98,8 @@ function didPlayerWin(playerId, game) {
   const onA = isPlayerOnSideA(playerId, game);
   return (onA && game.winner === "A") || (!onA && game.winner === "B");
 }
-function sortByDate(items, descending = false) {
-  return [...items].sort((a, b) =>
-    descending
-      ? new Date(b.date) - new Date(a.date)
-      : new Date(a.date) - new Date(b.date),
-  );
-}
-function sortByPoints(players, descending = true) {
-  return [...players].sort((a, b) =>
-    descending ? (b.pts || 0) - (a.pts || 0) : (a.pts || 0) - (b.pts || 0),
-  );
-}
+
+
 function getSelectedSeason(filter, currentSeason, allSeasons) {
   if (filter === "all") return null;
   if (filter === "current") return currentSeason;
@@ -641,11 +627,14 @@ const CSS = `
   .lb-card:last-child{border-bottom:none}
   .lb-card-rank{font-family:var(--disp);font-size:16px;font-weight:700;min-width:36px;color:var(--dim)}
   .lb-card-name{flex:1;font-weight:600;font-size:14px}
+  .lb-player-avatar{width:34px;height:34px;flex:0 0 34px;border-radius:50%;display:grid;place-items:center;overflow:hidden;border:2px solid var(--green);font-size:14px;font-weight:700;color:var(--green);background:var(--s1)}
+  .lb-player-avatar img{width:100%;height:100%;object-fit:cover}
+  .lb-player-canonical{display:block;font-size:10px;color:var(--dimmer);font-weight:400}
   .lb-card-pts{font-family:var(--disp);font-size:18px;font-weight:700;color:var(--amber);min-width:40px;text-align:right}
   .lb-card-meta{font-size:11px;color:var(--dimmer);margin-top:1px}
 
   /* ── ACCOUNT CARDS (mobile) ───────────────────────────────── */
-  .acct-cards{display:none;flex-direction:column;gap:8px}
+  .acct-table{display:block}.acct-cards{display:none;flex-direction:column;gap:8px}
   .acct-card{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--b1);border-radius:8px;background:var(--s2)}
   .acct-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .acct-card-name{font-weight:600;font-size:14px}
@@ -682,7 +671,7 @@ const CSS = `
   @media(max-width:980px){
     .lb-tbl-wrap{display:none}
     .lb-cards{display:flex}
-    .acct-cards{display:flex}
+    .acct-table{display:none!important}.acct-cards{display:flex!important}
     .topbar{padding:0 14px;gap:8px;height:52px}
     .brand{font-size:14px;letter-spacing:1px}
     .brand span{display:none}
@@ -721,437 +710,21 @@ const CSS = `
 
 // ── MMR ENGINE ─────────────────────────────────────────────────────────────
 
-function streakMult(streakPower, isWinner) {
-  const power = Math.max(0, streakPower || 0);
-  const t = Math.tanh(power / CONFIG.STREAK_POWER_SCALE);
-  const cap = isWinner ? CONFIG.STREAK_WIN_MAX : CONFIG.STREAK_LOSS_MAX;
-  return 1 + t * cap;
-}
 
-function updateStreakPower(currentPower, isWin, qualityScore) {
-  if (!isWin) return 0;
-  const base = currentPower || 0;
-  const decayed =
-    qualityScore < CONFIG.STREAK_DECAY_THRESHOLD
-      ? base * CONFIG.STREAK_QUALITY_DECAY
-      : base;
-  return Math.min(decayed + qualityScore, CONFIG.STREAK_WINDOW * 2);
-}
 
-function avg(ids, players, key) {
-  const found = ids
-    .map((id) => players.find((p) => p.id === id))
-    .filter(Boolean);
-  if (!found.length) return key === "mmr" ? CONFIG.STARTING_MMR : 0;
-  return found.reduce((s, p) => s + (p[key] || 0), 0) / found.length;
-}
 
-function avgWithMap(ids, playerMap, key) {
-  const found = ids.map((id) => playerMap.get(id)).filter(Boolean);
-  if (!found.length) return key === "mmr" ? CONFIG.STARTING_MMR : 0;
-  return found.reduce((s, p) => s + (p[key] || 0), 0) / found.length;
-}
 
-function computePlacements(games, seasons) {
-  const placements = {};
-  for (const g of games) {
-    const mk = getGamePlacementKey(g, seasons);
-    if (!mk) continue;
-    if (!placements[mk]) placements[mk] = {};
-    for (const pid of [...g.sideA, ...g.sideB]) {
-      placements[mk][pid] = (placements[mk][pid] || 0) + 1;
-    }
-  }
-  return placements;
-}
 
-function replayGames(basePlayers, games, seasonStart, seasons) {
-  let players = basePlayers.map((p) => ({
-    ...p,
-    mmr: CONFIG.STARTING_MMR,
-    pts: CONFIG.STARTING_PTS,
-    mmr_atk: CONFIG.STARTING_MMR,
-    mmr_def: CONFIG.STARTING_MMR,
-    wins: 0,
-    losses: 0,
-    streak: 0,
-    streakPower: 0,
-    wins_atk: 0,
-    losses_atk: 0,
-    wins_def: 0,
-    losses_def: 0,
-  }));
-  const seasonStartDate = seasonStart ? new Date(seasonStart) : null;
-  const sorted = sortByDate(games);
-  let playerMap = new Map(basePlayers.map((p) => [p.id, p]));
-  const placementCount = {};
-  const updatedGames = sorted.map((g) => {
-    const gameDate = g.date ? new Date(g.date) : null;
-    const inSeason =
-      !seasonStartDate || !gameDate || gameDate >= seasonStartDate;
-    const winIds = g.winner === "A" ? g.sideA : g.sideB;
-    const losIds = g.winner === "A" ? g.sideB : g.sideA;
-    const mk = getGamePlacementKey(g, seasons);
-    const monthPlacements = placementCount[mk] || {};
-    const isPlacedAtGameTime = (pid) =>
-      (monthPlacements[pid] || 0) >= CONFIG.MAX_PLACEMENTS_PER_MONTH;
-    const allPids = [...winIds, ...losIds];
-    const ranked = sortByPoints(players);
-    const rankOf = (id) => {
-      const i = ranked.findIndex((p) => p.id === id);
-      return i === -1 ? ranked.length : i;
-    };
-    playerMap = new Map(players.map((p) => [p.id, p]));
-    const oppAvgMMR = (ids) => avgWithMap(ids, playerMap, "mmr");
-    const oppAvgRankPlaced = (ids) => {
-      const placed = ids.filter(isPlacedAtGameTime);
-      if (!placed.length) return null;
-      return placed.reduce((s, id) => s + rankOf(id), 0) / placed.length;
-    };
-    const winnerScore = Math.max(g.scoreA, g.scoreB);
-    const loserScore = Math.min(g.scoreA, g.scoreB);
-    const oppWinMMR = oppAvgMMR(winIds);
-    const oppLosMMR = oppAvgMMR(losIds);
-    const oppWinRankPlaced = oppAvgRankPlaced(winIds);
-    const oppLosRankPlaced = oppAvgRankPlaced(losIds);
-    const gameRoles = g.roles || {};
-    const hasRoles = Object.keys(gameRoles).length === 4;
-    const atkRanked = [...players].sort(
-      (a, b) =>
-        (b.mmr_atk ?? CONFIG.STARTING_MMR) - (a.mmr_atk ?? CONFIG.STARTING_MMR),
-    );
-    const defRanked = [...players].sort(
-      (a, b) =>
-        (b.mmr_def ?? CONFIG.STARTING_MMR) - (a.mmr_def ?? CONFIG.STARTING_MMR),
-    );
-    const atkRankOf = (id) => {
-      const i = atkRanked.findIndex((p) => p.id === id);
-      return i === -1 ? atkRanked.length : i;
-    };
-    const defRankOf = (id) => {
-      const i = defRanked.findIndex((p) => p.id === id);
-      return i === -1 ? defRanked.length : i;
-    };
-    const playerDeltas = {};
-    allPids.forEach((pid) => {
-      const p = playerMap.get(pid);
-      if (!p) return;
-      const isWinner = winIds.includes(pid);
-      const myPlaced = isPlacedAtGameTime(pid);
-      const oppRankPlaced = isWinner ? oppLosRankPlaced : oppWinRankPlaced;
-      const myRole = gameRoles[pid];
-      const oppIds = isWinner ? losIds : winIds;
-      let playerMMR, oppMMRval, playerRank, oppRankVal;
-      if (hasRoles && myRole && myRole !== "FLEX") {
-        const oppRole = myRole === "ATK" ? "DEF" : "ATK";
-        const oppMatchId = oppIds.find((id) => gameRoles[id] === oppRole);
-        const oppMatch = oppMatchId ? playerMap.get(oppMatchId) : null;
-        if (myRole === "ATK") {
-          playerMMR = p.mmr_atk ?? p.mmr;
-          oppMMRval = oppMatch
-            ? (oppMatch.mmr_def ?? oppMatch.mmr)
-            : isWinner
-              ? oppLosMMR
-              : oppWinMMR;
-          playerRank = myPlaced ? atkRankOf(pid) : null;
-          oppRankVal =
-            myPlaced && oppMatchId && isPlacedAtGameTime(oppMatchId)
-              ? defRankOf(oppMatchId)
-              : null;
-        } else {
-          playerMMR = p.mmr_def ?? p.mmr;
-          oppMMRval = oppMatch
-            ? (oppMatch.mmr_atk ?? oppMatch.mmr)
-            : isWinner
-              ? oppLosMMR
-              : oppWinMMR;
-          playerRank = myPlaced ? defRankOf(pid) : null;
-          oppRankVal =
-            myPlaced && oppMatchId && isPlacedAtGameTime(oppMatchId)
-              ? atkRankOf(oppMatchId)
-              : null;
-        }
-      } else {
-        playerMMR = p.mmr;
-        oppMMRval = isWinner ? oppLosMMR : oppWinMMR;
-        playerRank = myPlaced ? rankOf(pid) : null;
-        oppRankVal = myPlaced && oppRankPlaced !== null ? oppRankPlaced : null;
-      }
-      const d = calcPlayerDelta({
-        winnerScore,
-        loserScore,
-        playerMMR,
-        playerRank,
-        playerStreakPower: p.streakPower || 0,
-        oppAvgMMR: oppMMRval,
-        oppAvgRank: oppRankVal,
-        isWinner,
-        playerRole: myRole,
-        playerPreferredRole: p.preferredRole,
-      });
-      playerDeltas[pid] = { ...d, role: myRole || null };
-    });
-    if (!placementCount[mk]) placementCount[mk] = {};
-    allPids.forEach((pid) => {
-      placementCount[mk][pid] = (placementCount[mk][pid] || 0) + 1;
-    });
-    players = players.map((p) => {
-      const d = playerDeltas[p.id];
-      if (!d) return p;
-      const isWin = winIds.includes(p.id);
-      const role = d.role;
-      if (isWin) {
-        const base = {
-          ...p,
-          wins: p.wins + 1,
-          wins_atk: (p.wins_atk || 0) + (role === "ATK" ? 1 : 0),
-          wins_def: (p.wins_def || 0) + (role === "DEF" ? 1 : 0),
-        };
-        if (!inSeason) return base;
-        const ns = (p.streak || 0) >= 0 ? (p.streak || 0) + 1 : 1;
-        const newPower = updateStreakPower(
-          p.streakPower || 0,
-          true,
-          d.qualityScore || 1,
-        );
-        const newAtk =
-          role === "ATK" ? (p.mmr_atk ?? p.mmr) + d.gain : (p.mmr_atk ?? p.mmr);
-        const newDef =
-          role === "DEF" ? (p.mmr_def ?? p.mmr) + d.gain : (p.mmr_def ?? p.mmr);
-        const newMMR =
-          role && role !== "FLEX"
-            ? Math.round((newAtk + newDef) / 2)
-            : p.mmr + d.gain;
-        return {
-          ...base,
-          mmr: newMMR,
-          mmr_atk: newAtk,
-          mmr_def: newDef,
-          pts: (p.pts || 0) + d.gain,
-          streak: ns,
-          streakPower: newPower,
-        };
-      }
-      const base = {
-        ...p,
-        losses: p.losses + 1,
-        losses_atk: (p.losses_atk || 0) + (role === "ATK" ? 1 : 0),
-        losses_def: (p.losses_def || 0) + (role === "DEF" ? 1 : 0),
-      };
-      if (!inSeason) return base;
-      const ns = (p.streak || 0) <= 0 ? (p.streak || 0) - 1 : -1;
-      const newAtk =
-        role === "ATK"
-          ? Math.max(0, (p.mmr_atk ?? p.mmr) - d.loss)
-          : (p.mmr_atk ?? p.mmr);
-      const newDef =
-        role === "DEF"
-          ? Math.max(0, (p.mmr_def ?? p.mmr) - d.loss)
-          : (p.mmr_def ?? p.mmr);
-      const newMMR =
-        role && role !== "FLEX"
-          ? Math.round((newAtk + newDef) / 2)
-          : Math.max(0, p.mmr - d.loss);
-      return {
-        ...base,
-        mmr: newMMR,
-        mmr_atk: newAtk,
-        mmr_def: newDef,
-        pts: Math.max(0, (p.pts || 0) - d.loss),
-        streak: ns,
-        streakPower: 0,
-      };
-    });
-    if (g.penalties && inSeason) {
-      players = players.map((p) => {
-        const pen = g.penalties[p.id];
-        if (!pen) return p;
-        const deduct =
-          (pen.yellow || 0) * CONFIG.YELLOW_CARD_PTS +
-          (pen.red || 0) * CONFIG.RED_CARD_PTS;
-        if (!deduct) return p;
-        return { ...p, pts: Math.max(0, (p.pts || 0) - deduct) };
-      });
-    }
-    const perPlayerGains = {},
-      perPlayerLosses = {},
-      perPlayerFactors = {};
-    winIds.forEach((id) => {
-      if (playerDeltas[id]) {
-        perPlayerGains[id] = playerDeltas[id].gain;
-        perPlayerFactors[id] = {
-          eloScale: +playerDeltas[id].eloScale.toFixed(3),
-          rankScale: +playerDeltas[id].rankScale.toFixed(3),
-          matchQuality: +playerDeltas[id].matchQuality.toFixed(3),
-          qualityScore: +playerDeltas[id].qualityScore.toFixed(3),
-          roleMult: +(playerDeltas[id].roleMult || 1).toFixed(3),
-        };
-      }
-    });
-    losIds.forEach((id) => {
-      if (playerDeltas[id]) {
-        perPlayerLosses[id] = playerDeltas[id].loss;
-        perPlayerFactors[id] = {
-          eloScale: +playerDeltas[id].eloScale.toFixed(3),
-          rankScale: +playerDeltas[id].rankScale.toFixed(3),
-          matchQuality: +playerDeltas[id].matchQuality.toFixed(3),
-          qualityScore: +playerDeltas[id].qualityScore.toFixed(3),
-          roleMult: +(playerDeltas[id].roleMult || 1).toFixed(3),
-        };
-      }
-    });
-    const avgGain = Math.round(
-      winIds.reduce((s, id) => s + (playerDeltas[id]?.gain || 0), 0) /
-        Math.max(winIds.length, 1),
-    );
-    const avgLoss = Math.round(
-      losIds.reduce((s, id) => s + (playerDeltas[id]?.loss || 0), 0) /
-        Math.max(losIds.length, 1),
-    );
-    return {
-      ...g,
-      ptsGain: avgGain,
-      ptsLoss: avgLoss,
-      mmrGain: avgGain,
-      mmrLoss: avgLoss,
-      perPlayerGains,
-      perPlayerLosses,
-      perPlayerFactors,
-    };
-  });
-  return { players, games: updatedGames };
-}
 
-function calcPlayerDelta({
-  winnerScore,
-  loserScore,
-  playerMMR,
-  playerRank,
-  playerStreakPower,
-  oppAvgMMR,
-  oppAvgRank,
-  isWinner,
-  playerRole,
-  playerPreferredRole,
-}) {
-  const scoreDiff = winnerScore - loserScore;
-  const scoreRatio = scoreDiff / Math.max(winnerScore, 1);
-  const scoreMult =
-    1 + CONFIG.SCORE_WEIGHT * Math.pow(scoreRatio, CONFIG.SCORE_EXP);
-  const mmrGap = playerMMR - oppAvgMMR;
-  const eloScale = 2 / (1 + Math.exp(mmrGap / CONFIG.ELO_DIVISOR));
-  const rankDifficulty =
-    playerRank === null || oppAvgRank === null
-      ? 1.0
-      : 1 +
-        CONFIG.RANK_WEIGHT *
-          Math.tanh((playerRank - oppAvgRank) / CONFIG.RANK_DIVISOR);
-  const rankScale = rankDifficulty;
-  const matchQuality = (() => {
-    const elo = eloScale,
-      rank = rankDifficulty;
-    if (rank >= 1.0 && elo >= 1.0) return Math.max(elo, 0.7 * elo + 0.3 * rank);
-    if (rank <= 1.0 && elo <= 1.0) return Math.max(0.7 * elo + 0.3 * rank, elo);
-    if (rank > elo) return Math.min(1.0, 0.7 * elo + 0.3 * rank);
-    return elo;
-  })();
-  const mult = streakMult(playerStreakPower, isWinner);
-  const qualityScore = matchQuality;
-  // FLEX is neutral (§3.6 — in position or FLEX = 1.0). Out-of-position = asymmetric bonus.
-  const isOutOfPosition = !!(
-    playerRole &&
-    playerRole !== "FLEX" &&
-    playerPreferredRole &&
-    playerPreferredRole !== "FLEX" &&
-    playerPreferredRole !== playerRole
-  );
-  const roleGainMult = isOutOfPosition ? CONFIG.ROLE_ALIGN_BONUS : 1.0;
-  const roleLossMult = isOutOfPosition ? 1 / CONFIG.ROLE_ALIGN_BONUS : 1.0;
-  const roleMult = roleGainMult;
-  if (isWinner) {
-    const gain = Math.max(
-      2,
-      Math.round(
-        CONFIG.BASE_GAIN * scoreMult * matchQuality * mult * roleGainMult,
-      ),
-    );
-    return {
-      gain,
-      loss: 0,
-      scoreMult,
-      eloScale,
-      rankScale,
-      matchQuality,
-      streakMultVal: mult,
-      qualityScore,
-      roleMult: roleGainMult,
-      roleLossMult,
-    };
-  } else {
-    const loss = Math.max(
-      1,
-      Math.round(
-        CONFIG.BASE_LOSS *
-          scoreMult *
-          (2 - matchQuality) *
-          mult *
-          CONFIG.LOSS_HARSHNESS *
-          roleLossMult,
-      ),
-    );
-    return {
-      gain: 0,
-      loss,
-      scoreMult,
-      eloScale,
-      rankScale,
-      matchQuality,
-      streakMultVal: mult,
-      qualityScore,
-      roleMult: roleGainMult,
-      roleLossMult,
-    };
-  }
-}
 
-function calcDelta({
-  winnerScore,
-  loserScore,
-  winnerAvgMMR,
-  loserAvgMMR,
-  winnerAvgStreakPower,
-  loserAvgStreakPower,
-  winnerAvgRank,
-  loserAvgRank,
-}) {
-  const scoreDiff = winnerScore - loserScore;
-  const scoreRatio = scoreDiff / Math.max(winnerScore, 1);
-  const scoreMult =
-    1 + CONFIG.SCORE_WEIGHT * Math.pow(scoreRatio, CONFIG.SCORE_EXP);
-  const mmrGap = winnerAvgMMR - loserAvgMMR;
-  const eloScale = 2 / (1 + Math.exp(mmrGap / CONFIG.ELO_DIVISOR));
-  const rankDiff = (loserAvgRank ?? 0) - (winnerAvgRank ?? 0);
-  const rankScale =
-    1 + CONFIG.RANK_WEIGHT * Math.tanh(rankDiff / CONFIG.RANK_DIVISOR);
-  const winMult = streakMult(winnerAvgStreakPower ?? 0, true);
-  const lossMult = streakMult(loserAvgStreakPower ?? 0, false);
-  const gain = Math.max(
-    2,
-    Math.round(CONFIG.BASE_GAIN * scoreMult * eloScale * rankScale * winMult),
-  );
-  const loss = Math.max(
-    1,
-    Math.round(
-      CONFIG.BASE_LOSS *
-        scoreMult *
-        (2 - eloScale) *
-        (2 - rankScale) *
-        lossMult *
-        CONFIG.LOSS_HARSHNESS,
-    ),
-  );
-  return { gain, loss, eloScale, rankScale, winMult, lossMult, scoreMult };
-}
+
+
+
+
+
+
+
+
 
 function getMonthKey() {
   const d = new Date();
@@ -1161,28 +734,7 @@ function getMonthKey() {
 // Returns the placement bucket key for a specific game.
 // With an active season: "season_<id>". Without: "all" (lifetime pool).
 // Uses date-only comparison to handle mid-day season starts correctly.
-function getGamePlacementKey(game, seasons) {
-  if (!seasons?.length) return "all";
-  const gameDate = game.date ? new Date(game.date) : null;
-  if (!gameDate) return "all";
 
-  // Strip time for date-only comparison
-  const toDateOnly = (d) =>
-    new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const gameDay = toDateOnly(gameDate);
-
-  const season = [...seasons]
-    .sort((a, b) => Date.parse(b.startAt) - Date.parse(a.startAt))
-    .find((s) => {
-      const startDate = s.startAt ? new Date(s.startAt) : null;
-      if (!startDate || isNaN(startDate)) return false;
-      const startDay = toDateOnly(startDate);
-      const endDay = s.endAt ? toDateOnly(new Date(s.endAt)) : null;
-      // Game is on/after season start and before/equal to season end
-      return gameDay >= startDay && (!endDay || gameDay <= endDay);
-    });
-  return season ? `season_${season.id}` : "all";
-}
 
 // Returns the placement bucket key for display/checks right now.
 function getCurrentPlacementKey(state) {
@@ -1773,13 +1325,7 @@ async function cleanupBackupsIfNeeded() {
     const now = Date.now();
     const last = readLocalNumber(LAST_BACKUP_CLEANUP_KEY, 0);
     if (now - last < BACKUP_CLEANUP_INTERVAL_MS) return;
-    await supabase
-      .from("app_state_history")
-      .delete()
-      .lt(
-        "saved_at",
-        new Date(now - BACKUP_RETENTION_DAYS * 86400000).toISOString(),
-      );
+    await supabase.rpc("cleanup_state_history", { p_before: new Date(now - BACKUP_RETENTION_DAYS * 86400000).toISOString() });
     writeLocalNumber(LAST_BACKUP_CLEANUP_KEY, now);
   } catch (e) {
     console.warn("[backup] cleanup failed:", e?.message || e);
@@ -2060,24 +1606,10 @@ function Toast({ t }) {
 // restored once (on the last release), regardless of mount/unmount order.
 // Token-keyed Set makes acquire/release idempotent (safe under StrictMode's
 // double-invoked effects and any accidental double-close).
-const scrollLockTokens = new Set();
-let scrollLockOriginalOverflow = null;
-function acquireScrollLock(token) {
-  if (scrollLockTokens.has(token)) return;
-  scrollLockTokens.add(token);
-  if (scrollLockTokens.size === 1) {
-    scrollLockOriginalOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-  }
-}
-function releaseScrollLock(token) {
-  if (!scrollLockTokens.has(token)) return;
-  scrollLockTokens.delete(token);
-  if (scrollLockTokens.size === 0) {
-    document.body.style.overflow = scrollLockOriginalOverflow ?? "";
-    scrollLockOriginalOverflow = null;
-  }
-}
+
+
+
+
 
 function Modal({
   onClose,
@@ -2085,6 +1617,7 @@ function Modal({
   large = false,
   variant = "",
   label = "League details",
+  style,
 }) {
   const dialogRef = useRef(null);
   useEffect(() => {
@@ -2096,7 +1629,7 @@ function Modal({
     return () => {
       dialog.close();
       releaseScrollLock(token);
-      if (previous?.isConnected) previous.focus();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, []);
   return createPortal(
@@ -2110,7 +1643,7 @@ function Modal({
       }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className={`modal ${large ? "modal-lg" : ""} ${variant}`}>
+      <div className={`modal ${large ? "modal-lg" : ""} ${variant}`} style={style}>
         <button
           className="icon-button modal-close"
           title="Close"
@@ -2397,239 +1930,12 @@ function ConfirmDialog({ title, msg, onConfirm, onCancel, danger = false }) {
 
 // ── MARKDOWN RENDERER ─────────────────────────────────────────────────────
 
-function escapeMdHtml(s) {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+
 // Only allow http(s)/mailto/relative/hash links -- blocks javascript: and
 // other script-bearing URI schemes in [text](url) links.
-function safeMdUrl(u) {
-  const url = u.trim();
-  return /^(https?:|mailto:|#|\/)/i.test(url) ? url : "#";
-}
 
-function renderMd(md) {
-  if (!md) return "";
-  const lines = md.split("\n");
-  const out = [];
-  let i = 0;
-  function inlineFormat(rawText) {
-    // Escape HTML first so any raw tags/attributes in the source render as
-    // literal text; every tag below this point is one we generate, not one
-    // the author's input can inject.
-    const text = escapeMdHtml(rawText);
-    return text
-      .replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>")
-      .replace(/___(.+?)___/g, "<strong><em>$1</em></strong>")
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/__(.+?)__/g, "<strong>$1</strong>")
-      .replace(/\*([^*\n]+?)\*/g, "<em>$1</em>")
-      .replace(/_([^_\n]+?)_/g, "<em>$1</em>")
-      .replace(/~~(.+?)~~/g, "<del>$1</del>")
-      .replace(
-        /==(.+?)==/g,
-        "<mark style='background:rgba(232,184,74,.25);color:var(--gold);padding:1px 3px;border-radius:3px'>$1</mark>",
-      )
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(
-        /\[([^\]]+)\]\(([^)]+)\)/g,
-        (_m, label, url) =>
-          `<a href='${safeMdUrl(url)}' target='_blank' rel='noopener' style='color:var(--amber);text-decoration:underline'>${label}</a>`,
-      )
-      .replace(
-        /\[\[([^\]]+)\]\]/g,
-        "<span style='color:var(--amber)'>$1</span>",
-      );
-  }
-  const calloutColors = {
-    note: "var(--blue)",
-    info: "var(--blue)",
-    tip: "var(--green)",
-    hint: "var(--green)",
-    success: "var(--green)",
-    check: "var(--green)",
-    done: "var(--green)",
-    warning: "var(--orange)",
-    caution: "var(--orange)",
-    attention: "var(--orange)",
-    danger: "var(--red)",
-    error: "var(--red)",
-    bug: "var(--red)",
-    important: "var(--amber)",
-    quote: "var(--dimmer)",
-    example: "var(--purple)",
-  };
-  const calloutIcons = {
-    note: "",
-    info: "",
-    tip: "",
-    hint: "",
-    success: "",
-    check: "",
-    done: "",
-    warning: "",
-    caution: "",
-    attention: "",
-    danger: "",
-    error: "",
-    bug: "",
-    important: "!",
-    quote: '"',
-    example: "≡",
-  };
-  while (i < lines.length) {
-    const line = lines[i];
-    if (/^```/.test(line)) {
-      const lang = line.slice(3).trim();
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !/^```/.test(lines[i])) {
-        codeLines.push(
-          lines[i]
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;"),
-        );
-        i++;
-      }
-      out.push(
-        `<pre style="background:var(--s2);border:1px solid var(--b2);border-radius:6px;padding:12px 14px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.7;margin:8px 0">${lang ? `<span style="font-size:10px;color:var(--dimmer);display:block;margin-bottom:6px;letter-spacing:1px;text-transform:uppercase">${lang}</span>` : ""}${codeLines.join("\n")}</pre>`,
-      );
-      i++;
-      continue;
-    }
-    if (/^> \[!(\w+)\]/.test(line)) {
-      const match = line.match(/^> \[!(\w+)\]\s*(.*)$/);
-      const type = (match[1] || "note").toLowerCase();
-      const title = match[2] || type.charAt(0).toUpperCase() + type.slice(1);
-      const color = calloutColors[type] || "var(--blue)";
-      const icon = calloutIcons[type] || "";
-      const bodyLines = [];
-      i++;
-      while (i < lines.length && /^> /.test(lines[i])) {
-        bodyLines.push(lines[i].slice(2));
-        i++;
-      }
-      out.push(
-        `<div style="border-left:3px solid ${color};background:color-mix(in srgb,${color} 8%,var(--s2));border-radius:0 6px 6px 0;padding:10px 14px;margin:8px 0"><div style="font-weight:700;color:${color};font-size:12px;margin-bottom:4px">${icon} ${inlineFormat(title)}</div><div style="color:var(--dim);font-size:13px;line-height:1.7">${bodyLines.map(inlineFormat).join("<br>")}</div></div>`,
-      );
-      continue;
-    }
-    if (/^> /.test(line)) {
-      const bqLines = [];
-      while (i < lines.length && /^> /.test(lines[i])) {
-        bqLines.push(lines[i].slice(2));
-        i++;
-      }
-      out.push(
-        `<blockquote style="border-left:3px solid var(--b2);padding:6px 14px;margin:6px 0;color:var(--dim);font-style:italic">${bqLines.map(inlineFormat).join("<br>")}</blockquote>`,
-      );
-      continue;
-    }
-    if (/^#{1,6} /.test(line)) {
-      const m = line.match(/^(#{1,6}) (.+)$/);
-      const lvl = m[1].length;
-      const sizes = [28, 18, 15, 13, 13, 13];
-      const colors = [
-        "var(--amber)",
-        "var(--text)",
-        "var(--text)",
-        "var(--dim)",
-        "var(--dim)",
-        "var(--dim)",
-      ];
-      out.push(
-        `<div style="font-family:var(--disp);font-size:${sizes[lvl - 1]}px;font-weight:${lvl <= 2 ? 700 : 600};color:${colors[lvl - 1]};margin:${lvl === 1 ? "0 0 12px" : "14px 0 5px"};${lvl === 2 ? "border-bottom:1px solid var(--b1);padding-bottom:4px" : ""}">${inlineFormat(m[2])}</div>`,
-      );
-      i++;
-      continue;
-    }
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
-      out.push(
-        '<hr style="border:none;border-top:1px solid var(--b2);margin:14px 0">',
-      );
-      i++;
-      continue;
-    }
-    if (/^\|.+\|/.test(line)) {
-      const tableLines = [];
-      while (i < lines.length && /^\|/.test(lines[i])) {
-        tableLines.push(lines[i]);
-        i++;
-      }
-      if (tableLines.length >= 2) {
-        const headers = tableLines[0]
-          .split("|")
-          .filter((_, j, a) => j > 0 && j < a.length - 1)
-          .map((h) => h.trim());
-        const alignRow = tableLines[1]
-          .split("|")
-          .filter((_, j, a) => j > 0 && j < a.length - 1);
-        const aligns = alignRow.map((c) => {
-          const t = c.trim();
-          return t.startsWith(":") && t.endsWith(":")
-            ? "center"
-            : t.endsWith(":")
-              ? "right"
-              : "left";
-        });
-        const rows = tableLines.slice(2).map((r) =>
-          r
-            .split("|")
-            .filter((_, j, a) => j > 0 && j < a.length - 1)
-            .map((c) => c.trim()),
-        );
-        out.push(
-          `<div style="overflow-x:auto;margin:8px 0"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>${headers.map((h, ci) => `<th style="text-align:${aligns[ci] || "left"};padding:6px 10px;border-bottom:2px solid var(--b2);color:var(--dimmer);font-weight:600;font-size:10px;letter-spacing:.5px;text-transform:uppercase;background:var(--s2)">${inlineFormat(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((row, ri) => `<tr style="${ri % 2 ? "background:rgba(255,255,255,.015)" : ""}">${row.map((cell, ci) => `<td style="text-align:${aligns[ci] || "left"};padding:6px 10px;border-bottom:1px solid var(--b1)">${inlineFormat(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`,
-        );
-      }
-      continue;
-    }
-    if (/^(\s*)([-*+]|\d+\.) /.test(line)) {
-      const listLines = [];
-      while (
-        i < lines.length &&
-        (/^(\s*)([-*+]|\d+\.) /.test(lines[i]) || /^\s{2,}\S/.test(lines[i]))
-      ) {
-        listLines.push(lines[i]);
-        i++;
-      }
-      const isOrdered = /^\s*\d+\./.test(listLines[0]);
-      const items = listLines
-        .map((item) => {
-          const m = item.match(/^(\s*)([-*+]|\d+\.) (.*)$/);
-          if (!m) return "";
-          const text = m[3];
-          if (/^\[[ xX]\] /.test(text)) {
-            const checked = /^\[[xX]\] /.test(text);
-            const label = text.replace(/^\[[ xX]\] /, "");
-            return `<li style="list-style:none;margin-left:-18px"><label style="display:flex;align-items:flex-start;gap:6px"><input type="checkbox" ${checked ? "checked" : ""} disabled style="margin-top:2px;accent-color:var(--amber)"><span style="${checked ? "text-decoration:line-through;opacity:.5" : ""}">${inlineFormat(label)}</span></label></li>`;
-          }
-          return `<li>${inlineFormat(text)}</li>`;
-        })
-        .join("");
-      out.push(
-        isOrdered
-          ? `<ol style="padding-left:20px;margin:6px 0">${items}</ol>`
-          : `<ul style="padding-left:20px;margin:6px 0">${items}</ul>`,
-      );
-      continue;
-    }
-    if (line.trim() === "") {
-      i++;
-      continue;
-    }
-    out.push(
-      `<p style="margin-bottom:8px;line-height:1.7;color:var(--dim);font-size:13px">${inlineFormat(line)}</p>`,
-    );
-    i++;
-  }
-  return out.join("\n");
-}
+
+
 
 function AnnouncementContent({ announcement, preview = false }) {
   const season = announcement.type === "seasonLaunch";
@@ -2661,7 +1967,7 @@ function AnnouncementContent({ announcement, preview = false }) {
       <div
         className="announcement-body md"
         dangerouslySetInnerHTML={{
-          __html: renderMd(
+          __html: renderMarkdown(
             announcement.body || (preview ? "*No content yet.*" : ""),
           ),
         }}
@@ -2720,6 +2026,7 @@ function PlayerProfile({
   onSelectedSeasonIdChange,
 }) {
   const [detailGameId, setDetailGameId] = useState(null);
+  const displayNickname = player.displayNickname || player.nickname;
   const detailGame = state.games.find((g) => g.id === detailGameId);
   const placementKey = getCurrentPlacementKey(state);
   const placements =
@@ -2772,6 +2079,7 @@ function PlayerProfile({
         large
         variant="player-profile"
         label={`${player.name} player profile`}
+        style={{ "--profile-accent": player.accent || "#5ec98a" }}
       >
         {/* Diamond banner — 3+ champs */}
         {isDiamond && (
@@ -2976,10 +2284,13 @@ function PlayerProfile({
           </div>
         )}
 
-        <div className="prof-head">
-          <div className="prof-av">{player.name[0].toUpperCase()}</div>
+        <div className="prof-head" style={player.accent ? { borderColor: player.accent } : undefined}>
+          <div className="prof-av" style={player.accent ? { borderColor: player.accent, color: player.accent } : undefined}>
+            {player.avatarUrl ? <img src={player.avatarUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: "inherit" }} onError={(e) => { e.currentTarget.style.display = "none"; }} /> : player.name[0].toUpperCase()}
+          </div>
           <div style={{ flex: 1 }}>
-            <div className="prof-name">{player.name}</div>
+            <div className="prof-name">{displayNickname || player.name}</div>
+            {displayNickname && <div className="prof-sub">{player.name}</div>}
             <div className="prof-sub">
               Current rank #{rank} ·{" "}
               {seasonMode === "all"
@@ -3445,6 +2756,9 @@ function PlayerProfile({
 
 function EditPlayerModal({ player, state, setState, showToast, onClose }) {
   const [name, setName] = useState(player.name);
+  const [nickname, setNickname] = useState(player.nickname || "");
+  const [avatarUrl, setAvatarUrl] = useState(player.avatarUrl || "");
+  const [accent, setAccent] = useState(player.accent || "");
   const [preferredRole, setPreferredRole] = useState(
     player.preferredRole || "FLEX",
   );
@@ -3479,6 +2793,9 @@ function EditPlayerModal({ player, state, setState, showToast, onClose }) {
           ? {
               ...p,
               name: name.trim(),
+              nickname: nickname.trim() || null,
+              avatarUrl: avatarUrl.trim() || null,
+              accent: accent || null,
               pts: newPts,
               streak: newStreak,
               position: positions.length === 0 ? "none" : positions,
@@ -3567,6 +2884,29 @@ function EditPlayerModal({ player, state, setState, showToast, onClose }) {
         </div>
         <div className="grid-2">
           <div className="field">
+            <label className="lbl">Nickname <span className="text-dd xs">optional</span></label>
+            <input className="inp inp-edit" value={nickname} maxLength={24}
+              onChange={(e) => setNickname(e.target.value)} placeholder="How you want to appear" />
+          </div>
+          <div className="field">
+            <label className="lbl">Profile picture URL <span className="text-dd xs">optional</span></label>
+            <input className="inp inp-edit" value={avatarUrl} maxLength={500}
+              onChange={(e) => setAvatarUrl(e.target.value)} placeholder="https://…" inputMode="url" />
+          </div>
+        </div>
+        <div className="field">
+          <label className="lbl">Profile accent</label>
+          <div className="fac" style={{ gap: 8, flexWrap: "wrap" }}>
+            {["", "#63d297", "#6fa8ff", "#e5b85c", "#d985a5", "#a78bfa"].map((v) => (
+              <button key={v || "default"} type="button" aria-label={v || "Default accent"}
+                aria-pressed={accent === v} onClick={() => setAccent(v)}
+                className={`accent-swatch ${accent === v ? "selected" : ""}`}
+                style={{ background: v || "var(--surface-frame)" }} />
+            ))}
+          </div>
+        </div>
+        <div className="grid-2">
+          <div className="field">
             <label className="lbl">Points (visible)</label>
             <input
               className="inp inp-edit"
@@ -3586,7 +2926,8 @@ function EditPlayerModal({ player, state, setState, showToast, onClose }) {
           </div>
         </div>
         <div className="field mt8">
-          <label className="lbl">Preferred Role</label>
+          <label className="lbl">Competitive preference</label>
+          <div className="xs text-dd" style={{ marginBottom: 8 }}>Used for automatic ATK/DEF assignment and ranking calculations. Changes apply immediately.</div>
           <div className="fac" style={{ gap: 6, marginBottom: 6 }}>
             {["ATK", "DEF", "FLEX"].map((v) => (
               <button
@@ -3599,7 +2940,8 @@ function EditPlayerModal({ player, state, setState, showToast, onClose }) {
               </button>
             ))}
           </div>
-          <label className="lbl">Position Badges</label>
+          <label className="lbl">Position badges</label>
+          <div className="xs text-dd" style={{ marginBottom: 8 }}>Cosmetic badges showing positions you play; they do not change ranking.</div>
           <div
             className="fac"
             style={{ gap: 6, flexWrap: "wrap", marginBottom: 4 }}
@@ -3753,7 +3095,16 @@ function GameDetail({
     }));
   }
 
+  function setPenaltyReason(pid, reason) {
+    setPenalties((current) => ({ ...current, [pid]: { ...(current[pid] || { yellow: 0, red: 0 }), reason } }));
+  }
+
+  function hasUnexplainedCards() {
+    return Object.values(penalties).some((penalty) => (penalty.yellow || 0) + (penalty.red || 0) > 0 && !(typeof penalty.reason === "string" && penalty.reason.trim()));
+  }
+
   function savePenalties() {
+    if (hasUnexplainedCards()) { showToast("Add a reason for each disciplinary card", "error"); return; }
     const updatedGame = { ...game, penalties };
     const editedGames = state.games.map((g) =>
       g.id === game.id ? updatedGame : g,
@@ -3806,6 +3157,7 @@ function GameDetail({
   }
 
   function saveEdit() {
+    if (hasUnexplainedCards()) { showToast("Add a reason for each disciplinary card", "error"); return; }
     const nA = parseInt(scoreA),
       nB = parseInt(scoreB);
     if (isNaN(nA) || isNaN(nB) || nA < 0 || nB < 0) {
@@ -4777,6 +4129,7 @@ function GameDetail({
                         −{penaltyTotal(p.id)} pts
                       </span>
                     )}
+                    {(pen.yellow || 0) + (pen.red || 0) > 0 && <label className="field penalty-reason" style={{ flex: "1 0 100%" }}><span className="lbl">Reason for cards · {p.name}</span><textarea className="inp" rows={2} maxLength={300} value={pen.reason || ""} onChange={(event) => setPenaltyReason(p.id, event.target.value)} placeholder="Describe the incident" /></label>}
                   </div>
                 );
               })}
@@ -4798,6 +4151,7 @@ function GameDetail({
             to this match
           </div>
         )}
+        {hasPenalties && <div className="penalty-reasons">{Object.entries(game.penalties || {}).filter(([, penalty]) => (penalty.yellow || 0) + (penalty.red || 0) > 0).map(([pid, penalty]) => <div key={pid}><strong>{pName(pid, state.players)}:</strong> {penalty.reason || "Reason not recorded"}</div>)}</div>}
 
         <div
           className="fac mt16"
@@ -4978,6 +4332,8 @@ function LeaderboardView({
   isAdmin,
   showToast,
   syncStatus,
+  activePlayerId,
+  publicProfiles = {},
 }) {
   const monthKey = getMonthKey();
   const placementKey = getCurrentPlacementKey(state);
@@ -4986,7 +4342,7 @@ function LeaderboardView({
     gameInSeason(g, currentSeason),
   );
   const seasonStats = computeWindowPlayerStats(state.players, seasonGames);
-  const ranked = [...(state.players ?? [])].sort(
+  const ranked = (state.players ?? []).map((player) => ({ ...player, ...(publicProfiles[player.id] || {}) })).sort(
     (a, b) => (b.pts || 0) - (a.pts || 0),
   );
   const [showRecalcConfirm, setShowRecalcConfirm] = useState(false);
@@ -4994,6 +4350,7 @@ function LeaderboardView({
   const [rankingLimit, setRankingLimit] = useState(() =>
     window.matchMedia("(max-width:980px)").matches ? 5 : 10,
   );
+  const [aroundMe, setAroundMe] = useState(false);
   const standingsRef = useRef(null);
   useEffect(() => {
     const media = window.matchMedia("(max-width:980px)");
@@ -5001,9 +4358,13 @@ function LeaderboardView({
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
+  const activeIndex = activePlayerId ? ranked.findIndex((p) => p.id === activePlayerId) : -1;
+  const visibleStart = aroundMe && activeIndex >= 0
+    ? Math.max(0, activeIndex - Math.floor(rankingLimit / 2))
+    : 0;
   const visibleRanked = rankingsExpanded
     ? ranked
-    : ranked.slice(0, rankingLimit);
+    : ranked.slice(visibleStart, visibleStart + rankingLimit);
 
   function doRecalc() {
     const { players, games } = replayGames(
@@ -5276,6 +4637,7 @@ function LeaderboardView({
               Rankings — {currentSeason?.label || fmtMonth(monthKey)}
             </span>
             <div className="fac" style={{ gap: 8 }}>
+              {activeIndex >= 0 && <button className={`btn btn-sm ${aroundMe ? "btn-p" : "btn-g"}`} onClick={() => setAroundMe((value) => !value)} aria-pressed={aroundMe}><UiIcon name="users" />{aroundMe ? "Full leaderboard" : "Around me"}</button>}
               <span
                 className={`rt-dot ${rtConnected ? "live" : ""}`}
                 title={rtConnected ? "Live" : "Connecting…"}
@@ -5326,7 +4688,9 @@ function LeaderboardView({
                 </thead>
                 <tbody>
                   {(() => {
-                    let placedCount = 0;
+                    let placedCount = visibleStart > 0
+                      ? ranked.slice(0, visibleStart).reduce((count, player) => count + (((state.monthlyPlacements[placementKey] || {})[player.id] || 0) >= CONFIG.MAX_PLACEMENTS_PER_MONTH ? 1 : 0), 0)
+                      : 0;
                     return visibleRanked.map((p, i) => {
                       const placements =
                         (state.monthlyPlacements[placementKey] || {})[p.id] ||
@@ -5350,6 +4714,7 @@ function LeaderboardView({
                           key={p.id}
                           data-player-id={p.id}
                           className={`lb-row ${anim}`}
+                          data-active-player={p.id === activePlayerId ? "true" : undefined}
                           style={{
                             animationDelay: `${i * 28}ms`,
                             opacity: isPlaced ? 1 : 0.6,
@@ -5405,7 +4770,8 @@ function LeaderboardView({
                                 flexWrap: "wrap",
                               }}
                             >
-                              <span className="bold">{p.name}</span>
+                              <span className="lb-player-avatar" style={p.accent ? { borderColor: p.accent, color: p.accent } : undefined}>{p.avatarUrl ? <img src={p.avatarUrl} alt="" /> : p.name[0]?.toUpperCase()}</span>
+                              <span><span className="bold">{p.displayNickname || p.name}</span>{p.displayNickname && <small className="lb-player-canonical">{p.name}</small>}</span>
                               {champCount >= 3 ? (
                                 <DiamondBadge count={champCount} />
                               ) : champCount > 0 ? (
@@ -5655,7 +5021,8 @@ function LeaderboardView({
                             flexWrap: "wrap",
                           }}
                         >
-                          <span className="lb-card-name">{p.name}</span>
+                          <span className="lb-player-avatar" style={p.accent ? { borderColor: p.accent, color: p.accent } : undefined}>{p.avatarUrl ? <img src={p.avatarUrl} alt="" /> : p.name[0]?.toUpperCase()}</span>
+                          <span className="lb-card-name">{p.displayNickname || p.name}{p.displayNickname && <small className="lb-player-canonical">{p.name}</small>}</span>
                           {champCount >= 3 ? (
                             <DiamondBadge count={champCount} />
                           ) : champCount > 0 ? (
@@ -6401,9 +5768,19 @@ const EMPTY_ROW = () => ({
   roles: {},
 });
 
-function LogView({ state, setState, showToast, active, syncStatus }) {
-  const [rows, setRows] = useState([EMPTY_ROW()]);
+const localDateTime = (date = new Date()) => {
+  const value = new Date(date);
+  value.setMinutes(value.getMinutes() - value.getTimezoneOffset());
+  return value.toISOString().slice(0, 16);
+};
+
+function LogView({ state, setState, showToast, active, syncStatus, submissionMode = false, submissionPlayerId, onSubmitGame }) {
+  const [rows, setRows] = useState(() => {
+    if (submissionMode) try { return JSON.parse(localStorage.getItem("ft_player_game_draft_v1") || "null") || [EMPTY_ROW()]; } catch { return [EMPTY_ROW()]; }
+    return [EMPTY_ROW()];
+  });
   const [errors, setErrors] = useState({});
+  const [submitting, setSubmitting] = useState(false);
   const [undoStack, setUndoStack] = useState([]);
   const [confirm, setConfirm] = useState(null);
   const [lastLogged, setLastLogged] = useState(null);
@@ -6418,6 +5795,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
   });
   const [tplName, setTplName] = useState("");
   const undoTimeout = useRef(null);
+
+  useEffect(() => {
+    if (submissionMode) try { localStorage.setItem("ft_player_game_draft_v1", JSON.stringify(rows)); } catch {}
+  }, [rows, submissionMode]);
 
   useEffect(() => {
     if (!active) return;
@@ -6499,6 +5880,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
     );
   }
 
+  function setRowPenaltyReason(rowId, pid, reason) {
+    setRows((current) => current.map((row) => row.id === rowId ? { ...row, penalties: { ...row.penalties, [pid]: { ...(row.penalties?.[pid] || { yellow: 0, red: 0 }), reason } } } : row));
+  }
+
   function togglePlayer(rowId, side, pid) {
     setRows((r) =>
       r.map((row) => {
@@ -6564,8 +5949,8 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
     localStorage.setItem("foosball_tpl", JSON.stringify(u));
   }
 
-  function submitAll(skipDuplicateCheck = false) {
-    if (pendingSubmission || !active) return;
+  async function submitAll(skipDuplicateCheck = false) {
+    if (pendingSubmission || submitting || !active) return;
     const newErrors = {};
     const monthKey = getMonthKey() ?? "default";
 
@@ -6578,6 +5963,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
         newErrors[row.id] = "A player appears on both sides";
         continue;
       }
+      if (submissionMode && ![...row.sideA, ...row.sideB].includes(submissionPlayerId)) {
+        newErrors[row.id] = "Your linked player must be in the game.";
+        continue;
+      }
       const sA = parseInt(row.scoreA, 10),
         sB = parseInt(row.scoreB, 10);
       if (isNaN(sA) || isNaN(sB) || sA < 0 || sB < 0) {
@@ -6586,6 +5975,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
       }
       if (sA === sB) {
         newErrors[row.id] = "No draws allowed";
+        continue;
+      }
+      if (Object.values(row.penalties || {}).some((penalty) => ((penalty.yellow || 0) + (penalty.red || 0)) > 0 && !(typeof penalty.reason === "string" && penalty.reason.trim()))) {
+        newErrors[row.id] = "Add a reason for each disciplinary card";
         continue;
       }
 
@@ -6671,7 +6064,7 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
             sideB: row.sideB,
             scoreA: sA,
             scoreB: sB,
-            date: today,
+            date: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString() : today,
           },
           state.games,
         );
@@ -6696,13 +6089,6 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
       }
     }
 
-    const snapshot = {
-      players: state.players,
-      games: state.games,
-      monthlyPlacements: state.monthlyPlacements,
-    };
-    setUndoStack((u) => [snapshot, ...u].slice(0, 5));
-
     const pendingGames = rows.map((row) => {
       const sA = parseInt(row.scoreA, 10),
         sB = parseInt(row.scoreB, 10);
@@ -6720,12 +6106,38 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
         scoreB: sB,
         roles: assignedRoles.length === 4 ? { ...row.roles } : {},
         ...(gamePenalties ? { penalties: gamePenalties } : {}),
-        date: new Date().toISOString(),
-        monthKey,
+        date: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString() : new Date().toISOString(),
+        monthKey: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString().slice(0, 7) : monthKey,
         ptsGain: 0,
         ptsLoss: 0,
       };
     });
+
+    if (submissionMode) {
+      setSubmitting(true);
+      const failures = [];
+      let queued = 0;
+      for (let i = 0; i < pendingGames.length; i++) {
+        const result = await onSubmitGame?.(pendingGames[i]);
+        if (result?.error) failures.push(`${pName(pendingGames[i].sideA[0], state.players)}: ${result.error}`);
+        else {
+          queued++;
+          const fingerprint = JSON.stringify(rows[i]);
+          setRows((current) => {
+            const index = current.findIndex((row) => JSON.stringify(row) === fingerprint);
+            return index < 0 ? current : current.filter((_, rowIndex) => rowIndex !== index);
+          });
+        }
+      }
+      setSubmitting(false);
+      if (!queued && failures.length) showToast(failures[0], "error");
+      else if (failures.length) showToast(`${queued} game${queued === 1 ? "" : "s"} sent; ${failures.length} stayed in your draft.`, "info");
+      else showToast(`${queued} game${queued === 1 ? "" : "s"} sent for staff approval.`, "ok");
+      return;
+    }
+
+    const snapshot = { players: state.players, games: state.games, monthlyPlacements: state.monthlyPlacements };
+    setUndoStack((u) => [snapshot, ...u].slice(0, 5));
 
     const basePlayers = state.players.map((p) => ({
       ...p,
@@ -7097,6 +6509,7 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                     )}
                   </div>
 
+                  {submissionMode && <label className="field" style={{ marginBottom: 10 }}><span className="lbl">Played at</span><input className="inp" type="datetime-local" value={row.playedAt || localDateTime()} onChange={(e) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, playedAt: e.target.value } : item))} /></label>}
                   <div
                     className="log-picker-grid"
                     style={{
@@ -7969,15 +7382,17 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                           );
                         })}
                       </div>
+                      {Object.entries(row.penalties || {}).filter(([, penalty]) => (penalty.yellow || 0) + (penalty.red || 0) > 0).map(([pid, penalty]) => <label className="field penalty-reason" key={pid}><span className="lbl">Reason for cards · {pName(pid, state.players)}</span><textarea className="inp" rows={2} maxLength={300} value={penalty.reason || ""} onChange={(event) => setRowPenaltyReason(row.id, pid, event.target.value)} placeholder="Describe the incident" /></label>)}
                     </div>
                   )}
                 </div>
               );
             })}
 
-            <button
+              <button
               className="add-row"
               onClick={() => setRows((r) => [...r, EMPTY_ROW()])}
+              disabled={submitting}
             >
               + Add Another Game
             </button>
@@ -8009,11 +7424,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                   <button
                     className="btn btn-p"
                     onClick={() => submitAll()}
-                    disabled={readyCount === 0 || !!pendingSubmission}
+                    disabled={readyCount === 0 || !!pendingSubmission || submitting}
                     style={{ opacity: readyCount === 0 ? 0.4 : 1 }}
                   >
-                    Submit {readyCount}/{rows.length} Game
-                    {rows.length !== 1 ? "s" : ""}
+                    {submissionMode ? (submitting ? "Sending…" : `Send ${readyCount}/${rows.length} for approval`) : `Submit ${readyCount}/${rows.length} Game${rows.length !== 1 ? "s" : ""}`}
                   </button>
                 );
               })()}
@@ -12100,7 +11514,7 @@ function RulesView({ state, setState, isAdmin, showToast }) {
           style={{ padding: 24 }}
           className="md"
           dangerouslySetInnerHTML={{
-            __html: renderMd(state.rules || DEFAULT_RULES),
+            __html: renderMarkdown(state.rules || DEFAULT_RULES),
           }}
         />
       </div>
@@ -12254,7 +11668,7 @@ function AdvancedPanel({
   return (
     <div className="card advanced-workspace" style={{ marginBottom: 12 }}>
       <div className="card-header">
-        <span className="card-title">Advanced Controls</span>
+        <span className="card-title">{section === "access" ? "Audit log" : "Advanced Controls"}</span>
       </div>
       <div style={{ padding: 16 }}>
         <div
@@ -12611,7 +12025,7 @@ function AdvancedPanel({
 
         <div
           className="card"
-          hidden={section !== "diagnostics"}
+          hidden={!(["diagnostics", "access"].includes(section))}
           style={{ marginTop: 12 }}
         >
           <div className="card-header">
@@ -12768,6 +12182,320 @@ function isPermissionError(msg) {
   return /permission|policy|rls|denied/i.test(msg || "");
 }
 
+const AUTHZ_CAPABILITY_LABELS = {
+  "league:edit_settings": "Change league settings",
+  "roster:edit_player": "Edit player profiles",
+  "roster:manage_access": "Approve profile links and access",
+  "games:score_match": "Record games",
+  "games:approve_match": "Approve submitted games",
+  "games:edit_history": "Correct official history",
+  "authz:manage_roles": "Manage roles and permissions",
+  "authz:assign_roles": "Assign roles to accounts",
+  "audit:view_all": "View the full audit log",
+  "audit:rewind": "Undo supported changes",
+};
+
+function ManageRolesPanel({ showToast }) {
+  const [model, setModel] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [profiles, setProfiles] = useState([]);
+  const [addUserId, setAddUserId] = useState("");
+  const [memberBusy, setMemberBusy] = useState(null);
+  const [exceptionUserId, setExceptionUserId] = useState("");
+  const [draggedRoleId, setDraggedRoleId] = useState(null);
+  const [orderBusy, setOrderBusy] = useState(false);
+
+  async function load() {
+    setError("");
+    const [result, profileResult] = await Promise.all([listAuthorizationModel(), listProfiles()]);
+    if (result.error) { setError(result.error); return; }
+    setModel(result);
+    setSelectedId((current) => current || result.roles[0]?.id || null);
+    if (!profileResult.error) setProfiles(profileResult.profiles || []);
+  }
+  useEffect(() => { load(); }, []);
+
+  async function addMember() {
+    if (!addUserId || !selectedId) return;
+    setMemberBusy(addUserId);
+    const result = await assignAuthzRole(addUserId, selectedId);
+    setMemberBusy(null);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    setAddUserId("");
+    await load();
+  }
+  async function removeMember(userId) {
+    if (!selectedId) return;
+    setMemberBusy(userId);
+    const result = await revokeAuthzRole(userId, selectedId);
+    setMemberBusy(null);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    await load();
+  }
+  async function changeException(userId, capabilityId, effect) {
+    const key = `${userId}:${capabilityId}`;
+    setMemberBusy(key);
+    const result = await setAuthzException(userId, capabilityId, effect || null);
+    setMemberBusy(null);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    await load();
+  }
+  useEffect(() => {
+    if (!model || !selectedId) return;
+    const role = model.roles.find((item) => item.id === selectedId);
+    if (!role) return;
+    setDraft({ ...role, capabilityIds: model.grants.filter((g) => g.role_id === role.id).map((g) => g.capability_id) });
+  }, [model, selectedId]);
+
+  async function save() {
+    if (!draft?.name.trim()) return;
+    setBusy(true);
+    const result = await saveAuthorizationRole(draft, draft.capabilityIds);
+    setBusy(false);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    showToast?.("Role permissions saved", "ok");
+    if (result.role?.id) setSelectedId(result.role.id);
+    await load();
+  }
+  async function moveRole(roleId, targetIndex) {
+    const roles = [...(model?.roles || [])];
+    const sourceIndex = roles.findIndex((role) => role.id === roleId);
+    if (sourceIndex < 0 || targetIndex < 0 || targetIndex >= roles.length || sourceIndex === targetIndex) return;
+    const [role] = roles.splice(sourceIndex, 1);
+    roles.splice(targetIndex, 0, role);
+    setOrderBusy(true);
+    const result = await reorderAuthorizationRoles(roles.map((item) => item.id));
+    setOrderBusy(false);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    await load();
+  }
+  function addRole() {
+    setSelectedId(null);
+    setDraft({ id: null, name: "New role", rank: Math.max(0, (model.roles.at(-1)?.rank || 0) - 1), is_preset: false, capabilityIds: [] });
+  }
+  const grouped = useMemo(() => (model?.capabilities || []).reduce((groups, item) => {
+    const key = item.category || "Other";
+    (groups[key] ||= []).push(item);
+    return groups;
+  }, {}), [model]);
+
+  return <div className="card roles-panel">
+    <div className="card-header"><div><span className="card-title">Roles &amp; permissions</span><p className="xs text-dd">Position 1 has the most access. A permission never lets a role manage someone above it.</p></div><button className="btn btn-p btn-sm" onClick={addRole} disabled={!model}>Add role</button></div>
+    {error && <div className="msg msg-e role-error"><span>{isPermissionError(error) ? "Access denied — role management permission required." : error}</span><button className="btn btn-sm" onClick={load}>Retry</button></div>}
+    {!model && !error && <div className="roles-loading xs text-dd">Loading role policy…</div>}
+    {model && <div className="roles-workspace">
+      <div className="roles-list" aria-label="Roles, ordered by access">
+        {model.roles.map((role, index) => <div key={role.id} className="role-choice-row" draggable={!orderBusy} onDragStart={(event) => { setDraggedRoleId(role.id); event.dataTransfer.effectAllowed = "move"; }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (draggedRoleId) moveRole(draggedRoleId, index); setDraggedRoleId(null); }} onDragEnd={() => setDraggedRoleId(null)}><button className="role-choice" aria-current={role.id === selectedId ? "true" : undefined} onClick={() => setSelectedId(role.id)}><span>{role.name}</span><small>#{index + 1}{index === 0 ? " · highest" : ""}{role.is_preset ? " · preset" : ""}</small></button><span className="role-order-buttons"><button type="button" className="btn btn-g btn-sm" aria-label={`Move ${role.name} up`} disabled={orderBusy || index === 0} onClick={() => moveRole(role.id, index - 1)}>↑</button><button type="button" className="btn btn-g btn-sm" aria-label={`Move ${role.name} down`} disabled={orderBusy || index === model.roles.length - 1} onClick={() => moveRole(role.id, index + 1)}>↓</button></span></div>)}
+      </div>
+      {draft && <div className="role-editor">
+        <div className="role-editor-head"><div><h3>{draft.name}</h3><p className="xs text-dd">Drag a role or use the arrows to set its authority position.</p></div><button className="btn btn-p btn-sm" onClick={save} disabled={busy}>{busy ? "Saving…" : "Save changes"}</button></div>
+        <div className="role-fields"><label className="field"><span className="lbl">Role name</span><input className="inp" value={draft.name} disabled={draft.is_preset} onChange={(e) => setDraft({ ...draft, name: e.target.value })}/></label></div>
+        <div className="capability-groups">{Object.entries(grouped).map(([category, capabilities]) => <fieldset key={category} className="capability-group"><legend>{category}</legend>{capabilities.map((capability) => <label key={capability.id} className="capability-toggle"><input type="checkbox" checked={draft.capabilityIds.includes(capability.id)} onChange={(e) => setDraft({ ...draft, capabilityIds: e.target.checked ? [...draft.capabilityIds, capability.id] : draft.capabilityIds.filter((id) => id !== capability.id) })}/><span><strong>{AUTHZ_CAPABILITY_LABELS[capability.id] || capability.id}</strong><small>{capability.description}</small></span></label>)}</fieldset>)}</div>
+
+        <div className="role-members mt16">
+          <div className="card-header"><span className="card-title">Members</span><p className="xs text-dd">Accounts holding {draft.name}. Assigning requires outranking both this role and the account.</p></div>
+          <div className="fac" style={{ gap: 8, marginTop: 8 }}>
+            <select className="inp" value={addUserId} onChange={(e) => setAddUserId(e.target.value)}>
+              <option value="">Add account…</option>
+              {profiles.filter((p) => !(model.members || []).some((m) => m.role_id === selectedId && m.user_id === p.user_id)).map((p) => (
+                <option key={p.user_id} value={p.user_id}>{p.username}</option>
+              ))}
+            </select>
+            <button className="btn btn-sm btn-p" disabled={!addUserId || memberBusy === addUserId} onClick={addMember}>Add</button>
+          </div>
+          <div className="stack mt8">
+            {(model.members || []).filter((m) => m.role_id === selectedId).map((m) => {
+              const p = profiles.find((item) => item.user_id === m.user_id);
+              return (
+                <div key={m.user_id} className="fac" style={{ justifyContent: "space-between" }}>
+                  <span>{p?.username || m.user_id}</span>
+                  <button className="btn btn-sm btn-d" disabled={memberBusy === m.user_id} onClick={() => removeMember(m.user_id)}>Remove</button>
+                </div>
+              );
+            })}
+            {(model.members || []).filter((m) => m.role_id === selectedId).length === 0 && (
+              <div className="xs text-dd">No accounts hold this role yet.</div>
+            )}
+          </div>
+        </div>
+        <div className="role-members">
+          <div className="card-header"><span className="card-title">Account exceptions</span><p className="xs text-dd">An explicit Allow or Deny overrides role permissions. The server checks account hierarchy.</p></div>
+          <select className="inp mt8" value={exceptionUserId} onChange={(e) => setExceptionUserId(e.target.value)}>
+            <option value="">Choose an account…</option>
+            {profiles.map((p) => <option key={p.user_id} value={p.user_id}>{p.username}</option>)}
+          </select>
+          {exceptionUserId && <div className="stack mt8">{model.capabilities.map((capability) => {
+            const exception = model.exceptions.find((item) => item.user_id === exceptionUserId && item.capability_id === capability.id);
+            const key = `${exceptionUserId}:${capability.id}`;
+            return <label className="capability-toggle" key={capability.id}><span><strong>{AUTHZ_CAPABILITY_LABELS[capability.id] || capability.id}</strong><small>{capability.description}</small></span><select className="inp inp-sm" aria-label={`${capability.id} exception`} value={exception?.effect || ""} disabled={memberBusy === key} onChange={(e) => changeException(exceptionUserId, capability.id, e.target.value)}><option value="">Inherit</option><option value="ALLOW">Allow</option><option value="DENY">Deny</option></select></label>;
+          })}</div>}
+        </div>
+      </div>}
+    </div>}
+  </div>;
+}
+
+const AUDIT_ACTION_LABELS = {
+  create_account: "Account created",
+  admin_update_profile: "Account updated",
+  admin_delete_profile: "Account deleted",
+  assign_authz_role: "Role assigned",
+  revoke_authz_role: "Role revoked",
+  set_authz_exception: "Exception set",
+  admin_save_authz_role: "Role definition saved",
+  review_profile_request: "Request reviewed",
+  request_profile_link: "Profile requested",
+  submit_game: "Game submitted",
+  review_game_submission: "Game submission reviewed",
+  set_profile_customization: "Profile updated",
+  save_authz_role: "Role definition saved",
+  reorder_authz_roles: "Roles reordered",
+  update_state: "League state updated",
+  restore_state: "State restored",
+  restore_audit_change: "Change reverted",
+  hard_reset: "Leaderboard reset",
+};
+
+function AuditLogPanel({ showToast, players = [], state, onRestored }) {
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState("");
+  const [actionFilter, setActionFilter] = useState("");
+  const [targetFilter, setTargetFilter] = useState("");
+  const [actorFilter, setActorFilter] = useState("");
+  const [since, setSince] = useState("");
+  const [expandedId, setExpandedId] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [eventActions, setEventActions] = useState({});
+
+  async function load() {
+    setError("");
+    const result = await listAuditLog({
+      action: actionFilter || undefined,
+      targetType: targetFilter || undefined,
+      actorCallSign: actorFilter || undefined,
+      since: since ? new Date(since).toISOString() : undefined,
+    });
+    if (result.error) { setError(result.error); setRows([]); return; }
+    setRows(result.rows);
+  }
+  useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { listAuditActors().then((result) => { if (!result.error) setAccounts(result.profiles || []); }); }, []);
+
+  function describe(row) {
+    const details = row.details || {};
+    const account = (id) => accounts.find((item) => item.user_id === id)?.username || "account";
+    const player = (id) => players.find((item) => item.id === id)?.name || id || "player";
+    if (row.action === "submit_game") {
+      const game = details.payload || {};
+      const side = (ids = []) => ids.map(player).join(" & ");
+      const cards = Object.values(game.penalties || {}).reduce((count, penalty) => count + (penalty.yellow || 0) + (penalty.red || 0), 0);
+      return `submitted ${side(game.sideA)} ${game.scoreA ?? "?"}–${game.scoreB ?? "?"} ${side(game.sideB)}${cards ? ` · ${cards} disciplinary card${cards === 1 ? "" : "s"} noted` : ""}`;
+    }
+    if (row.action === "review_game_submission") {
+      const game = details.payload || {};
+      const cards = Object.values(game.penalties || {}).reduce((count, penalty) => count + (penalty.yellow || 0) + (penalty.red || 0), 0);
+      return `${details.status || "reviewed"} ${sideNames(game.sideA, player)} ${game.scoreA ?? "?"}–${game.scoreB ?? "?"} ${sideNames(game.sideB, player)}${cards ? ` · ${cards} disciplinary card${cards === 1 ? "" : "s"} noted` : ""}`;
+    }
+    if (row.action === "request_profile_link") return `requested ${details.request_type === "onboarding_creation" ? `new player ${details.canonical_name || ""}` : `link to ${player(details.player_id)}`}`;
+    if (row.action === "review_profile_request") return `${details.status || "reviewed"} ${details.request_type === "onboarding_creation" ? `new-player request ${details.canonical_name || ""}` : `claim for ${player(details.player_id)}`}`;
+    if (row.action === "create_account") return `created @${details.username || "account"} (${details.role || "player"})`;
+    if (row.action === "admin_delete_profile") return `deleted @${details.username || "account"} (${details.role || "role unknown"})`;
+    if (row.action === "admin_update_profile") return `updated @${account(row.target_id)}: ${details.before_role || "role"} → ${details.role || "unchanged"}${details.active !== details.before_active ? details.active ? ", reactivated" : ", deactivated" : ""}`;
+    if (["assign_authz_role", "revoke_authz_role"].includes(row.action)) return `${row.action === "assign_authz_role" ? "assigned" : "removed"} ${details.role_name || "role"} ${row.action === "assign_authz_role" ? "to" : "from"} @${account(row.target_id)}`;
+    if (row.action === "set_authz_exception") return `${details.effect || "cleared"} ${details.capability_id || "permission"} for @${account(row.target_id)}`;
+    if (["save_authz_role", "admin_save_authz_role"].includes(row.action)) return `updated ${details.name || "role"} permissions`;
+    if (row.action === "reorder_authz_roles") return `changed the order of ${details.after?.length || "several"} roles`;
+    if (row.action === "set_profile_customization") { const profile = details.after || details; return `updated player profile to ${profile.nickname || "no nickname"} with ${profile.accent || "default"} accent`; }
+    if (row.action === "update_state") {
+      const gameLabel = (game) => `${sideNames(game.sideA, player)} ${game.scoreA}–${game.scoreB} ${sideNames(game.sideB, player)}`;
+      const changes = [];
+      if (details.added_games?.length) changes.push(`logged ${details.added_games.slice(0, 2).map(gameLabel).join("; ")}${details.added_games.length > 2 ? ` +${details.added_games.length - 2} games` : ""}`);
+      if (details.removed_games?.length) changes.push(`removed ${details.removed_games.slice(0, 2).map(gameLabel).join("; ")}${details.removed_games.length > 2 ? ` +${details.removed_games.length - 2} games` : ""}`);
+      if (details.changed_games?.length) changes.push(`corrected ${details.changed_games.slice(0, 2).map((game) => `${gameLabel(game.before)} → ${gameLabel(game.after)}`).join("; ")}`);
+      return changes.join(" · ") || "updated league settings";
+    }
+    if (row.action === "restore_audit_change") return `reverted ${AUDIT_ACTION_LABELS[details.reverted_action] || details.reverted_action || "a change"}`;
+    return details.status ? `${AUDIT_ACTION_LABELS[row.action] || row.action}: ${details.status}` : (AUDIT_ACTION_LABELS[row.action] || row.action);
+  }
+
+  const actionOptions = useMemo(() => Object.keys(AUDIT_ACTION_LABELS), []);
+  const targetOptions = useMemo(() => [...new Set((rows || []).map((r) => r.target_type).filter(Boolean))], [rows]);
+  const groups = useMemo(() => (rows || []).reduce((result, row) => {
+    const actorId = row.actor_user_id || row.actor_call_sign || "system";
+    const timestamp = Date.parse(row.created_at || "") || 0;
+    let group = result.at(-1);
+    if (!group || group.actorId !== actorId || Math.abs(group.timestamp - timestamp) > 5 * 60 * 1000) {
+      group = { id: row.id, actorId, actor: row.actor_call_sign || "System", timestamp, rows: [] };
+      result.push(group);
+    }
+    group.rows.push(row);
+    return result;
+  }, []), [rows]);
+
+  async function runEventAction(row) {
+    const action = eventActions[row.id];
+    if (action === "view") { setExpandedId(row.id); return; }
+    if (action !== "revert" || !row.details?.recovery_id) return;
+    if (!window.confirm("Restore the league to the exact state before this change? Any later league changes will also be undone.")) return;
+    const result = await restoreAuditChange(row.id, state?._v || 0);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    onRestored?.(result.state);
+    showToast?.("League restored to before this change", "ok");
+    load();
+  }
+
+  return (
+    <details className="card audit-panel">
+      <summary className="audit-panel-summary"><span className="card-title">Audit log</span><span className="xs text-dd">{rows?.length ?? "…"} events · grouped by user and 5-minute activity</span><span className="disclosure-chevron" aria-hidden="true">›</span></summary>
+      <div className="audit-panel-content">
+      <div className="xs text-dd audit-intro">Each group expands into its recorded changes. Revert is available only where an exact recovery point exists.</div>
+      <div className="audit-filters">
+        <select className="inp inp-sm" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)}>
+          <option value="">All actions</option>
+          {actionOptions.map((a) => <option key={a} value={a}>{AUDIT_ACTION_LABELS[a] || a}</option>)}
+        </select>
+        <select className="inp inp-sm" value={targetFilter} onChange={(e) => setTargetFilter(e.target.value)}>
+          <option value="">All targets</option>
+          {targetOptions.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+        <input className="inp inp-sm" placeholder="Actor…" value={actorFilter} onChange={(e) => setActorFilter(e.target.value)} />
+        <input className="inp inp-sm" type="date" value={since} onChange={(e) => setSince(e.target.value)} />
+        <button className="btn btn-g btn-sm" onClick={load}>Apply</button>
+      </div>
+      {error && <div className="msg msg-e" style={{ margin: "0 20px 16px" }}>{error}</div>}
+      <div className="audit-rows">
+        {rows === null && <div className="xs text-dd audit-empty">Loading…</div>}
+        {rows && rows.length === 0 && !error && <div className="xs text-dd audit-empty">No matching events.</div>}
+        {groups.map((group) => {
+          const latest = group.rows[0];
+          const summary = group.rows.length === 1 ? describe(latest) : `${describe(latest)} + ${group.rows.length - 1} more actions`;
+          const actorAvatar = accounts.find((profile) => profile.user_id === group.actorId)?.avatarUrl;
+          return <details key={group.id} className="audit-activity">
+            <summary className="audit-activity-summary"><span className="audit-avatar" aria-hidden="true">{actorAvatar ? <img src={actorAvatar} alt="" /> : group.actor.slice(0, 1).toUpperCase()}</span><span className="audit-activity-copy"><strong>{group.actor}</strong> {summary}<small>{new Date(group.timestamp).toLocaleString("en-GB")} · {group.rows.length} {group.rows.length === 1 ? "action" : "actions"}</small></span><span className="audit-chevron" aria-hidden="true">›</span></summary>
+            <div className="audit-activity-events">{group.rows.map((row) => <div key={row.id} className="audit-event"><div className="audit-event-copy"><span className="audit-action-badge">{AUDIT_ACTION_LABELS[row.action] || row.action}</span><strong>{describe(row)}</strong><small>{row.actor_role || "Account"} · {new Date(row.created_at).toLocaleString("en-GB")}</small></div><div className="audit-event-tools"><select className="inp inp-sm" aria-label={`Actions for ${AUDIT_ACTION_LABELS[row.action] || row.action}`} value={eventActions[row.id] || ""} onChange={(e) => setEventActions((current) => ({ ...current, [row.id]: e.target.value }))}><option value="">Event actions…</option><option value="view">View recorded details</option>{row.details?.recovery_id && <option value="revert">Revert to before change</option>}</select><button className="btn btn-g btn-sm" disabled={!eventActions[row.id]} onClick={() => runEventAction(row)}>Open</button></div><details className="audit-event-details" open={expandedId === row.id} onToggle={(event) => { if (event.currentTarget.open) setExpandedId(row.id); else if (expandedId === row.id) setExpandedId(null); }}><summary>Change details</summary><pre className="audit-details-json">{row.details ? JSON.stringify(row.details, null, 2) : "No additional details recorded."}</pre></details></div>)}</div>
+          </details>;
+        })}
+      </div>
+      </div>
+    </details>
+  );
+}
+
+function sideNames(ids = [], resolve) { return ids.map(resolve).join(" & "); }
+
+function ProfileRequestsPanel({ showToast, players = [] }) {
+  const [requests, setRequests] = useState(null);
+  const [profiles, setProfiles] = useState([]);
+  const [busy, setBusy] = useState(null);
+  const load = useCallback(async () => { const [result, accountResult] = await Promise.all([listProfileRequests(), listProfiles()]); setRequests(result.error ? [] : result.requests); if (!accountResult.error) setProfiles(accountResult.profiles || []); }, []);
+  useEffect(() => { load(); }, [load]);
+  async function review(request, status) { setBusy(request.id); const result = await reviewProfileRequest(request.id, status, request.player_id); setBusy(null); if (result.error) showToast?.(result.error, "err"); else { showToast?.(`Request ${status}`, "ok"); load(); } }
+  return <div className="card profile-requests"><div className="card-header"><div><span className="card-title">Pending profile requests</span><p className="xs text-dd">Claims and onboarding requests require staff review.</p></div><button className="btn btn-sm btn-g" onClick={load}>Refresh</button></div><div style={{padding:16}}>{requests === null && <div className="xs text-dd">Loading requests…</div>}{requests?.length === 0 && <div className="xs text-dd">No pending requests.</div>}{requests?.filter((r) => r.status === "pending").map((request) => { const claimant = profiles.find((p) => p.user_id === request.user_id)?.username || "Unknown account"; const player = players.find((p) => p.id === request.player_id)?.name; return <div className="request-row" key={request.id}><div><strong>{claimant} → {request.request_type === "onboarding_creation" ? "New player" : player || request.canonical_name || "Unknown player"}</strong><div className="xs text-dd">{request.request_type === "onboarding_creation" ? "Onboarding creation" : "Profile claim"}{request.canonical_name && request.request_type === "onboarding_creation" ? ` · ${request.canonical_name}` : ""}</div></div><div className="fac"><button className="btn btn-sm btn-p" disabled={busy===request.id} onClick={() => review(request, "approved")}>Approve</button><button className="btn btn-sm btn-d" disabled={busy===request.id} onClick={() => review(request, "rejected")}>Reject</button></div></div>;})}</div></div>;
+}
+
 function ManageLoginsPanel({ showToast, currentUserId }) {
   const [username, setUsername] = useState("");
   const [role, setRole] = useState("referee");
@@ -12841,6 +12569,23 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
     loadProfiles();
   }
 
+  async function handleDelete(userId, username) {
+    if (userId === currentUserId) {
+      showToast?.("You can't delete your own account", "err");
+      return;
+    }
+    if (!confirm(`Permanently delete "${username}"? This cannot be undone.`)) return;
+    setSavingId(userId);
+    const result = await deleteAccount(userId);
+    setSavingId(null);
+    if (result.error) {
+      showToast?.(result.error, "err");
+      return;
+    }
+    showToast?.("Account deleted", "ok");
+    loadProfiles();
+  }
+
   return (
     <div className="card" style={{ marginTop: 12 }}>
       <div className="card-header">
@@ -12849,7 +12594,7 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
       <div style={{ padding: 16 }}>
         <div className="xs text-dd" style={{ marginBottom: 14 }}>
           Creates a username + passphrase login. The passphrase is generated
-          automatically (via DinoPass) and shown exactly once below. Write it
+          automatically and shown exactly once below. Write it
           down and hand it to the person now; it cannot be retrieved again after
           you navigate away.
         </div>
@@ -12901,9 +12646,8 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
         )}
 
         <div className="card" style={{ marginTop: 12 }}>
-          <div className="card-header">
-            <span className="card-title">Existing Logins</span>
-          </div>
+          <details className="existing-logins">
+          <summary className="card-header"><span className="card-title">Existing Logins</span><span className="xs text-dd">{profiles?.length ?? "…"} accounts</span><span className="disclosure-chevron" aria-hidden="true">›</span></summary>
           <div style={{ padding: 16 }}>
             <div className="xs text-dd" style={{ marginBottom: 12 }}>
               Change a role, or deactivate a login (blocks sign-in immediately
@@ -12942,7 +12686,7 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
 
             {profiles && profiles.length > 0 && (
               <>
-                <div className="tbl-wrap">
+                <div className="tbl-wrap acct-table">
                   <table className="tbl">
                     <thead>
                       <tr>
@@ -12999,6 +12743,14 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
                             >
                               {p.active ? "Deactivate" : "Reactivate"}
                             </button>
+                            <button
+                              className="btn btn-sm btn-d"
+                              style={{ marginLeft: 6 }}
+                              disabled={savingId === p.user_id}
+                              onClick={() => handleDelete(p.user_id, p.username)}
+                            >
+                              Delete
+                            </button>
                           </td>
                         </tr>
                       ))}
@@ -13046,6 +12798,13 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
                         >
                           {p.active ? "Deactivate" : "Reactivate"}
                         </button>
+                        <button
+                          className="btn btn-sm btn-d"
+                          disabled={savingId === p.user_id}
+                          onClick={() => handleDelete(p.user_id, p.username)}
+                        >
+                          Delete
+                        </button>
                       </div>
                       <div className="acct-card-meta">
                         {p.created_at
@@ -13058,6 +12817,7 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
               </>
             )}
           </div>
+          </details>
         </div>
       </div>
     </div>
@@ -13154,12 +12914,42 @@ export default function App() {
   }, []);
 
   const [state, setState] = useState(SEED);
-  const [adminProfile, setAdminProfile] = useState(null); // { user_id, role, call_sign, active } | null
-  const isAdmin = !!adminProfile;
+  const [adminProfile, setAdminProfile] = useState(null); // signed-in account profile
+  const [publicProfiles, setPublicProfiles] = useState({});
+  const isStaff = ["referee", "gameadmin", "sysadmin"].includes(adminProfile?.role);
+  const isAdmin = isStaff;
   useEffect(() => {
     restoreSession().then((p) => {
       if (p) setAdminProfile(p);
     });
+  }, []);
+  useEffect(() => {
+    let live = true;
+    const load = async () => {
+      const result = await listPublicPlayerCustomizations();
+      if (result.error || !live) return;
+      const rows = {};
+      result.profiles.forEach((row) => {
+        rows[row.player_id] = {
+          displayNickname: row.display_nickname,
+          accent: PROFILE_ACCENT_COLORS[row.accent] || null,
+          avatarUrl: row.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(row.avatar_path).data.publicUrl : null,
+        };
+      });
+      setPublicProfiles(rows);
+    };
+    const refresh = (event) => {
+      const profile = event.detail;
+      if (profile?.player_id) setPublicProfiles((current) => ({ ...current, [profile.player_id]: {
+        ...current[profile.player_id], displayNickname: profile.display_nickname,
+        accent: PROFILE_ACCENT_COLORS[profile.accent] || null,
+        avatarUrl: profile.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(profile.avatar_path).data.publicUrl : null,
+      } }));
+      load();
+    };
+    load();
+    window.addEventListener("ft-public-player-customization", refresh);
+    return () => { live = false; window.removeEventListener("ft-public-player-customization", refresh); };
   }, []);
   const {
     view: tab,
@@ -13173,6 +12963,9 @@ export default function App() {
   const [loadError, setLoadError] = useState(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [showLogin, setShowLogin] = useState(false);
+  const [showAccountAuth, setShowAccountAuth] = useState(false);
+  const [showAccountWorkspace, setShowAccountWorkspace] = useState(false);
+  const [showGameEntry, setShowGameEntry] = useState(false);
   const [toast, setToast] = useState(null);
   const [showAnnouncement, setShowAnnouncement] = useState(false);
   const [selPlayer, setSelPlayer] = useState(null);
@@ -13254,7 +13047,7 @@ export default function App() {
       isRemoteUpdate.current = false;
       return;
     }
-    if (!adminProfile) return;
+    if (!isAdmin) return;
     setSyncStatus("saving");
     const pendingSnapshot = stateRef.current;
     saveState(
@@ -13524,6 +13317,8 @@ export default function App() {
           connected={rtConnected}
           loading={loading}
           onLogin={() => setShowLogin(true)}
+          onAccount={() => adminProfile ? setShowAccountWorkspace(true) : setShowAccountAuth(true)}
+          onLogGame={() => setShowGameEntry(true)}
           onLogout={() => {
             signOutAdmin();
             setAdminProfile(null);
@@ -13554,6 +13349,7 @@ export default function App() {
             </section>
           ) : (
             <>
+              {!adminProfile && <GuestAccountPrompt onOpenAccount={() => setShowAccountAuth(true)} />}
               {(tab === "ranks" || tab === "stats") && (
                 <RanksHeading
                   view={tab}
@@ -13583,6 +13379,8 @@ export default function App() {
                       setProfileSeasonMode("season");
                       setProfileSeasonId(getCurrentSeason(state)?.id || "");
                     }}
+                    activePlayerId={adminProfile?.player_id || state.currentUserPlayerId || (typeof localStorage !== "undefined" ? localStorage.getItem("ft_player_id") : null)}
+                    publicProfiles={publicProfiles}
                   />
                 )}
               </section>
@@ -13665,8 +13463,10 @@ export default function App() {
               </section>
               {visited.has("admin") && (
                 <section hidden={tab !== "admin"} aria-label="Administration">
-                  {!isAdmin ? (
+                  {!adminProfile ? (
                     <AdminLogin onLogin={setAdminProfile} />
+                  ) : !isStaff ? (
+                    <section className="card access-denied" role="status"><div className="card-header"><h1 className="card-title">Staff access required</h1></div><div style={{padding:16}}><p className="text-d sm">Your player account can browse the league and submit games, but it cannot open staff tools.</p><button className="btn btn-g" onClick={() => navTo("ranks")}>Return to standings</button></div></section>
                   ) : (
                     <>
                       <div
@@ -13715,6 +13515,7 @@ export default function App() {
                                   "recovery",
                                   "diagnostics",
                                   "advanced",
+                                  "access",
                                 ].includes(adminTab)
                               }
                             >
@@ -13731,13 +13532,7 @@ export default function App() {
                             {adminTab === "diagnostics" && (
                               <SyncTestPanel {...commonProps} />
                             )}
-                            {adminTab === "accounts" &&
-                              adminProfile.role === "sysadmin" && (
-                                <ManageLoginsPanel
-                                  showToast={showToast}
-                                  currentUserId={adminProfile.user_id}
-                                />
-                              )}
+                            {adminTab === "access" && adminProfile.role === "sysadmin" && <div className="access-control-stack"><ManageLoginsPanel showToast={showToast} currentUserId={adminProfile.user_id} /><ProfileRequestsPanel showToast={showToast} players={state.players} /><SubmissionReviewPanel showToast={showToast} players={state.players} /><ManageRolesPanel showToast={showToast} /><AuditLogPanel showToast={showToast} players={state.players} state={state} onRestored={(next) => { isRemoteUpdate.current = true; setState(normaliseState(next)); }} /></div>}
                           </div>
                         </div>
                       </div>
@@ -13778,9 +13573,24 @@ export default function App() {
             />
           </Modal>
         )}
+        {showAccountAuth && (
+          <Modal onClose={() => setShowAccountAuth(false)}>
+            <AccountAuthModal onClose={() => setShowAccountAuth(false)} onAuthenticated={(profile) => { setAdminProfile(profile); setShowAccountAuth(false); }} showToast={showToast} />
+          </Modal>
+        )}
+        {showAccountWorkspace && adminProfile && (
+          <Modal large onClose={() => setShowAccountWorkspace(false)}>
+            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} onProfileUpdated={setAdminProfile} onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowAccountWorkspace(false); }} />
+          </Modal>
+        )}
+        {showGameEntry && adminProfile && !isStaff && (
+          <Modal large variant="player-game-entry" onClose={() => setShowGameEntry(false)}>
+            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} onProfileUpdated={setAdminProfile} showSubmit renderGameLogger={({ playerId, onSubmitGame }) => <div className="log-view player-submission-log"><LogView {...commonProps} active={showGameEntry} syncStatus={syncStatus} submissionMode submissionPlayerId={playerId} onSubmitGame={onSubmitGame} /></div>} onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowGameEntry(false); }} />
+          </Modal>
+        )}
         {currentSelPlayer && !editPlayer && (
           <PlayerProfile
-            player={currentSelPlayer}
+            player={{ ...currentSelPlayer, ...(publicProfiles[currentSelPlayer.id] || {}) }}
             state={state}
             setState={setState}
             showToast={showToast}

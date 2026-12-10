@@ -38,10 +38,20 @@ function validateUsername(username: string): string | null {
   return null;
 }
 
-async function dinopassWord(): Promise<string> {
-  const res = await fetch("https://www.dinopass.com/password/simple");
-  if (!res.ok) throw new Error(`DinoPass request failed: ${res.status}`);
-  return (await res.text()).trim();
+const PASSPHRASE_WORDS = [
+  "amber", "badger", "canyon", "cedar", "coral", "delta", "ember", "falcon",
+  "garnet", "harbor", "indigo", "jasper", "kelp", "lagoon", "maple", "nectar",
+  "onyx", "pebble", "quartz", "ridge", "saffron", "tundra", "umber", "violet",
+  "willow", "yonder", "zephyr", "cinder", "dune", "fern",
+];
+function localPassphrase(): string {
+  const values = new Uint32Array(3);
+  crypto.getRandomValues(values);
+  const pick = (index: number) => PASSPHRASE_WORDS[values[index] % PASSPHRASE_WORDS.length];
+  const a = pick(0);
+  const b = pick(1);
+  const num = values[2] % 90 + 10;
+  return `${a}${b.charAt(0).toUpperCase()}${b.slice(1)}${num}`;
 }
 
 function corsHeaders(origin: string | null) {
@@ -122,7 +132,7 @@ Deno.serve(async (req) => {
       });
     }
 
-    const passphrase = await dinopassWord();
+    const passphrase = localPassphrase();
     const syntheticEmail = usernameToEmail(username);
 
     const { data: newUser, error: createErr } = await admin.auth.admin.createUser({
@@ -160,7 +170,24 @@ Deno.serve(async (req) => {
       });
     }
 
-    await admin.from("audit_log").insert({
+    const presetName = role === "sysadmin" ? "Admin" : role === "gameadmin" ? "Game Admin" : "Referee";
+    const { data: preset, error: presetErr } = await admin.from("authz_roles")
+      .select("id").eq("name", presetName).eq("active", true).maybeSingle();
+    if (presetErr || !preset) {
+      await admin.auth.admin.deleteUser(newUser.user.id);
+      return new Response(JSON.stringify({ error: presetErr?.message || `Authorization role ${presetName} is missing; apply database migrations first` }), {
+        status: 500, headers: { ...corsHeaders(origin), "Content-Type": "application/json" },
+      });
+    }
+    const { error: assignmentErr } = await admin.from("authz_user_roles").insert({ user_id: newUser.user.id, role_id: preset.id });
+    if (assignmentErr) {
+      await admin.auth.admin.deleteUser(newUser.user.id);
+      return new Response(JSON.stringify({ error: assignmentErr.message }), {
+        status: 500, headers: { ...corsHeaders(origin), "Content-Type": "application/json" },
+      });
+    }
+
+    const { error: auditErr } = await admin.from("audit_log").insert({
       actor_user_id: user.id,
       actor_call_sign: callerProfile.username ?? callerProfile.call_sign,
       actor_role: callerProfile.role,
@@ -169,6 +196,12 @@ Deno.serve(async (req) => {
       target_id: newUser.user.id,
       details: { username, role },
     });
+    if (auditErr) {
+      await admin.auth.admin.deleteUser(newUser.user.id);
+      return new Response(JSON.stringify({ error: `Account creation was rolled back because audit logging failed: ${auditErr.message}` }), {
+        status: 500, headers: { ...corsHeaders(origin), "Content-Type": "application/json" },
+      });
+    }
 
     // Passphrase is returned exactly once. It is never stored anywhere in plaintext after this.
     return new Response(
