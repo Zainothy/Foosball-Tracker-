@@ -97,26 +97,6 @@ export async function refreshAccountProfile() {
   catch (error) { return { error: error.message || "Unable to refresh account" }; }
 }
 
-// Fire-and-forget audit logging. Server derives actor identity from the JWT --
-// a client can never spoof who performed an action.
-export async function logAudit(
-  action,
-  targetType = null,
-  targetId = null,
-  details = null,
-) {
-  try {
-    await supabase.rpc("log_audit_event", {
-      p_action: action,
-      p_target_type: targetType,
-      p_target_id: targetId ? String(targetId) : null,
-      p_details: details,
-    });
-  } catch (e) {
-    console.warn("[audit] log failed:", e);
-  }
-}
-
 // Sysadmin-only. Lists all admin/referee accounts (RLS: "Sysadmins can read all profiles").
 export async function listProfiles() {
   const { data, error } = await supabase

@@ -27,7 +27,6 @@ import {
   signInWithUsername,
   signOutAdmin,
   restoreSession,
-  logAudit,
   createAccount,
   listProfiles,
   updateProfile,
