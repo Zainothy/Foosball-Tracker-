@@ -35,16 +35,22 @@ import {
   listAuthorizationModel,
   assignAuthzRole,
   revokeAuthzRole,
+  setAuthzException,
+  reorderAuthorizationRoles,
   listAuditLog,
+  listAuditActors,
+  restoreAuditChange,
   saveAuthorizationRole,
   listProfileRequests,
   reviewProfileRequest,
+  listPublicPlayerCustomizations,
 } from "./authClient";
 
 
 
 const SYNC_DEBUG = true;
 const BACKUP_MIN_INTERVAL_MS = 10 * 60 * 1000;
+const PROFILE_ACCENT_COLORS = { amber: "#e8b84a", mint: "#7cd9a5", coral: "#e08a72", violet: "#a78bd9", sky: "#6fb8d9", gold: "#d4af37" };
 const BACKUP_RETENTION_DAYS = 30;
 const BACKUP_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const CLIENT_ID_KEY = "ft_client_id";
@@ -621,6 +627,9 @@ const CSS = `
   .lb-card:last-child{border-bottom:none}
   .lb-card-rank{font-family:var(--disp);font-size:16px;font-weight:700;min-width:36px;color:var(--dim)}
   .lb-card-name{flex:1;font-weight:600;font-size:14px}
+  .lb-player-avatar{width:34px;height:34px;flex:0 0 34px;border-radius:50%;display:grid;place-items:center;overflow:hidden;border:2px solid var(--green);font-size:14px;font-weight:700;color:var(--green);background:var(--s1)}
+  .lb-player-avatar img{width:100%;height:100%;object-fit:cover}
+  .lb-player-canonical{display:block;font-size:10px;color:var(--dimmer);font-weight:400}
   .lb-card-pts{font-family:var(--disp);font-size:18px;font-weight:700;color:var(--amber);min-width:40px;text-align:right}
   .lb-card-meta{font-size:11px;color:var(--dimmer);margin-top:1px}
 
@@ -1316,13 +1325,7 @@ async function cleanupBackupsIfNeeded() {
     const now = Date.now();
     const last = readLocalNumber(LAST_BACKUP_CLEANUP_KEY, 0);
     if (now - last < BACKUP_CLEANUP_INTERVAL_MS) return;
-    await supabase
-      .from("app_state_history")
-      .delete()
-      .lt(
-        "saved_at",
-        new Date(now - BACKUP_RETENTION_DAYS * 86400000).toISOString(),
-      );
+    await supabase.rpc("cleanup_state_history", { p_before: new Date(now - BACKUP_RETENTION_DAYS * 86400000).toISOString() });
     writeLocalNumber(LAST_BACKUP_CLEANUP_KEY, now);
   } catch (e) {
     console.warn("[backup] cleanup failed:", e?.message || e);
@@ -1614,6 +1617,7 @@ function Modal({
   large = false,
   variant = "",
   label = "League details",
+  style,
 }) {
   const dialogRef = useRef(null);
   useEffect(() => {
@@ -1639,7 +1643,7 @@ function Modal({
       }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className={`modal ${large ? "modal-lg" : ""} ${variant}`}>
+      <div className={`modal ${large ? "modal-lg" : ""} ${variant}`} style={style}>
         <button
           className="icon-button modal-close"
           title="Close"
@@ -2022,6 +2026,7 @@ function PlayerProfile({
   onSelectedSeasonIdChange,
 }) {
   const [detailGameId, setDetailGameId] = useState(null);
+  const displayNickname = player.displayNickname || player.nickname;
   const detailGame = state.games.find((g) => g.id === detailGameId);
   const placementKey = getCurrentPlacementKey(state);
   const placements =
@@ -2074,6 +2079,7 @@ function PlayerProfile({
         large
         variant="player-profile"
         label={`${player.name} player profile`}
+        style={{ "--profile-accent": player.accent || "#5ec98a" }}
       >
         {/* Diamond banner — 3+ champs */}
         {isDiamond && (
@@ -2283,8 +2289,8 @@ function PlayerProfile({
             {player.avatarUrl ? <img src={player.avatarUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: "inherit" }} onError={(e) => { e.currentTarget.style.display = "none"; }} /> : player.name[0].toUpperCase()}
           </div>
           <div style={{ flex: 1 }}>
-            <div className="prof-name">{player.name}</div>
-            {player.nickname && <div className="prof-sub">“{player.nickname}”</div>}
+            <div className="prof-name">{displayNickname || player.name}</div>
+            {displayNickname && <div className="prof-sub">{player.name}</div>}
             <div className="prof-sub">
               Current rank #{rank} ·{" "}
               {seasonMode === "all"
@@ -3089,7 +3095,16 @@ function GameDetail({
     }));
   }
 
+  function setPenaltyReason(pid, reason) {
+    setPenalties((current) => ({ ...current, [pid]: { ...(current[pid] || { yellow: 0, red: 0 }), reason } }));
+  }
+
+  function hasUnexplainedCards() {
+    return Object.values(penalties).some((penalty) => (penalty.yellow || 0) + (penalty.red || 0) > 0 && !(typeof penalty.reason === "string" && penalty.reason.trim()));
+  }
+
   function savePenalties() {
+    if (hasUnexplainedCards()) { showToast("Add a reason for each disciplinary card", "error"); return; }
     const updatedGame = { ...game, penalties };
     const editedGames = state.games.map((g) =>
       g.id === game.id ? updatedGame : g,
@@ -3142,6 +3157,7 @@ function GameDetail({
   }
 
   function saveEdit() {
+    if (hasUnexplainedCards()) { showToast("Add a reason for each disciplinary card", "error"); return; }
     const nA = parseInt(scoreA),
       nB = parseInt(scoreB);
     if (isNaN(nA) || isNaN(nB) || nA < 0 || nB < 0) {
@@ -4113,6 +4129,7 @@ function GameDetail({
                         −{penaltyTotal(p.id)} pts
                       </span>
                     )}
+                    {(pen.yellow || 0) + (pen.red || 0) > 0 && <label className="field penalty-reason" style={{ flex: "1 0 100%" }}><span className="lbl">Reason for cards · {p.name}</span><textarea className="inp" rows={2} maxLength={300} value={pen.reason || ""} onChange={(event) => setPenaltyReason(p.id, event.target.value)} placeholder="Describe the incident" /></label>}
                   </div>
                 );
               })}
@@ -4134,6 +4151,7 @@ function GameDetail({
             to this match
           </div>
         )}
+        {hasPenalties && <div className="penalty-reasons">{Object.entries(game.penalties || {}).filter(([, penalty]) => (penalty.yellow || 0) + (penalty.red || 0) > 0).map(([pid, penalty]) => <div key={pid}><strong>{pName(pid, state.players)}:</strong> {penalty.reason || "Reason not recorded"}</div>)}</div>}
 
         <div
           className="fac mt16"
@@ -4315,6 +4333,7 @@ function LeaderboardView({
   showToast,
   syncStatus,
   activePlayerId,
+  publicProfiles = {},
 }) {
   const monthKey = getMonthKey();
   const placementKey = getCurrentPlacementKey(state);
@@ -4323,7 +4342,7 @@ function LeaderboardView({
     gameInSeason(g, currentSeason),
   );
   const seasonStats = computeWindowPlayerStats(state.players, seasonGames);
-  const ranked = [...(state.players ?? [])].sort(
+  const ranked = (state.players ?? []).map((player) => ({ ...player, ...(publicProfiles[player.id] || {}) })).sort(
     (a, b) => (b.pts || 0) - (a.pts || 0),
   );
   const [showRecalcConfirm, setShowRecalcConfirm] = useState(false);
@@ -4751,7 +4770,8 @@ function LeaderboardView({
                                 flexWrap: "wrap",
                               }}
                             >
-                              <span className="bold">{p.name}</span>
+                              <span className="lb-player-avatar" style={p.accent ? { borderColor: p.accent, color: p.accent } : undefined}>{p.avatarUrl ? <img src={p.avatarUrl} alt="" /> : p.name[0]?.toUpperCase()}</span>
+                              <span><span className="bold">{p.displayNickname || p.name}</span>{p.displayNickname && <small className="lb-player-canonical">{p.name}</small>}</span>
                               {champCount >= 3 ? (
                                 <DiamondBadge count={champCount} />
                               ) : champCount > 0 ? (
@@ -5001,7 +5021,8 @@ function LeaderboardView({
                             flexWrap: "wrap",
                           }}
                         >
-                          <span className="lb-card-name">{p.name}</span>
+                          <span className="lb-player-avatar" style={p.accent ? { borderColor: p.accent, color: p.accent } : undefined}>{p.avatarUrl ? <img src={p.avatarUrl} alt="" /> : p.name[0]?.toUpperCase()}</span>
+                          <span className="lb-card-name">{p.displayNickname || p.name}{p.displayNickname && <small className="lb-player-canonical">{p.name}</small>}</span>
                           {champCount >= 3 ? (
                             <DiamondBadge count={champCount} />
                           ) : champCount > 0 ? (
@@ -5747,9 +5768,19 @@ const EMPTY_ROW = () => ({
   roles: {},
 });
 
-function LogView({ state, setState, showToast, active, syncStatus }) {
-  const [rows, setRows] = useState([EMPTY_ROW()]);
+const localDateTime = (date = new Date()) => {
+  const value = new Date(date);
+  value.setMinutes(value.getMinutes() - value.getTimezoneOffset());
+  return value.toISOString().slice(0, 16);
+};
+
+function LogView({ state, setState, showToast, active, syncStatus, submissionMode = false, submissionPlayerId, onSubmitGame }) {
+  const [rows, setRows] = useState(() => {
+    if (submissionMode) try { return JSON.parse(localStorage.getItem("ft_player_game_draft_v1") || "null") || [EMPTY_ROW()]; } catch { return [EMPTY_ROW()]; }
+    return [EMPTY_ROW()];
+  });
   const [errors, setErrors] = useState({});
+  const [submitting, setSubmitting] = useState(false);
   const [undoStack, setUndoStack] = useState([]);
   const [confirm, setConfirm] = useState(null);
   const [lastLogged, setLastLogged] = useState(null);
@@ -5764,6 +5795,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
   });
   const [tplName, setTplName] = useState("");
   const undoTimeout = useRef(null);
+
+  useEffect(() => {
+    if (submissionMode) try { localStorage.setItem("ft_player_game_draft_v1", JSON.stringify(rows)); } catch {}
+  }, [rows, submissionMode]);
 
   useEffect(() => {
     if (!active) return;
@@ -5845,6 +5880,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
     );
   }
 
+  function setRowPenaltyReason(rowId, pid, reason) {
+    setRows((current) => current.map((row) => row.id === rowId ? { ...row, penalties: { ...row.penalties, [pid]: { ...(row.penalties?.[pid] || { yellow: 0, red: 0 }), reason } } } : row));
+  }
+
   function togglePlayer(rowId, side, pid) {
     setRows((r) =>
       r.map((row) => {
@@ -5910,8 +5949,8 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
     localStorage.setItem("foosball_tpl", JSON.stringify(u));
   }
 
-  function submitAll(skipDuplicateCheck = false) {
-    if (pendingSubmission || !active) return;
+  async function submitAll(skipDuplicateCheck = false) {
+    if (pendingSubmission || submitting || !active) return;
     const newErrors = {};
     const monthKey = getMonthKey() ?? "default";
 
@@ -5924,6 +5963,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
         newErrors[row.id] = "A player appears on both sides";
         continue;
       }
+      if (submissionMode && ![...row.sideA, ...row.sideB].includes(submissionPlayerId)) {
+        newErrors[row.id] = "Your linked player must be in the game.";
+        continue;
+      }
       const sA = parseInt(row.scoreA, 10),
         sB = parseInt(row.scoreB, 10);
       if (isNaN(sA) || isNaN(sB) || sA < 0 || sB < 0) {
@@ -5932,6 +5975,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
       }
       if (sA === sB) {
         newErrors[row.id] = "No draws allowed";
+        continue;
+      }
+      if (Object.values(row.penalties || {}).some((penalty) => ((penalty.yellow || 0) + (penalty.red || 0)) > 0 && !(typeof penalty.reason === "string" && penalty.reason.trim()))) {
+        newErrors[row.id] = "Add a reason for each disciplinary card";
         continue;
       }
 
@@ -6017,7 +6064,7 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
             sideB: row.sideB,
             scoreA: sA,
             scoreB: sB,
-            date: today,
+            date: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString() : today,
           },
           state.games,
         );
@@ -6042,13 +6089,6 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
       }
     }
 
-    const snapshot = {
-      players: state.players,
-      games: state.games,
-      monthlyPlacements: state.monthlyPlacements,
-    };
-    setUndoStack((u) => [snapshot, ...u].slice(0, 5));
-
     const pendingGames = rows.map((row) => {
       const sA = parseInt(row.scoreA, 10),
         sB = parseInt(row.scoreB, 10);
@@ -6066,12 +6106,38 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
         scoreB: sB,
         roles: assignedRoles.length === 4 ? { ...row.roles } : {},
         ...(gamePenalties ? { penalties: gamePenalties } : {}),
-        date: new Date().toISOString(),
-        monthKey,
+        date: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString() : new Date().toISOString(),
+        monthKey: submissionMode && row.playedAt ? new Date(row.playedAt).toISOString().slice(0, 7) : monthKey,
         ptsGain: 0,
         ptsLoss: 0,
       };
     });
+
+    if (submissionMode) {
+      setSubmitting(true);
+      const failures = [];
+      let queued = 0;
+      for (let i = 0; i < pendingGames.length; i++) {
+        const result = await onSubmitGame?.(pendingGames[i]);
+        if (result?.error) failures.push(`${pName(pendingGames[i].sideA[0], state.players)}: ${result.error}`);
+        else {
+          queued++;
+          const fingerprint = JSON.stringify(rows[i]);
+          setRows((current) => {
+            const index = current.findIndex((row) => JSON.stringify(row) === fingerprint);
+            return index < 0 ? current : current.filter((_, rowIndex) => rowIndex !== index);
+          });
+        }
+      }
+      setSubmitting(false);
+      if (!queued && failures.length) showToast(failures[0], "error");
+      else if (failures.length) showToast(`${queued} game${queued === 1 ? "" : "s"} sent; ${failures.length} stayed in your draft.`, "info");
+      else showToast(`${queued} game${queued === 1 ? "" : "s"} sent for staff approval.`, "ok");
+      return;
+    }
+
+    const snapshot = { players: state.players, games: state.games, monthlyPlacements: state.monthlyPlacements };
+    setUndoStack((u) => [snapshot, ...u].slice(0, 5));
 
     const basePlayers = state.players.map((p) => ({
       ...p,
@@ -6443,6 +6509,7 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                     )}
                   </div>
 
+                  {submissionMode && <label className="field" style={{ marginBottom: 10 }}><span className="lbl">Played at</span><input className="inp" type="datetime-local" value={row.playedAt || localDateTime()} onChange={(e) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, playedAt: e.target.value } : item))} /></label>}
                   <div
                     className="log-picker-grid"
                     style={{
@@ -7315,15 +7382,17 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                           );
                         })}
                       </div>
+                      {Object.entries(row.penalties || {}).filter(([, penalty]) => (penalty.yellow || 0) + (penalty.red || 0) > 0).map(([pid, penalty]) => <label className="field penalty-reason" key={pid}><span className="lbl">Reason for cards · {pName(pid, state.players)}</span><textarea className="inp" rows={2} maxLength={300} value={penalty.reason || ""} onChange={(event) => setRowPenaltyReason(row.id, pid, event.target.value)} placeholder="Describe the incident" /></label>)}
                     </div>
                   )}
                 </div>
               );
             })}
 
-            <button
+              <button
               className="add-row"
               onClick={() => setRows((r) => [...r, EMPTY_ROW()])}
+              disabled={submitting}
             >
               + Add Another Game
             </button>
@@ -7355,11 +7424,10 @@ function LogView({ state, setState, showToast, active, syncStatus }) {
                   <button
                     className="btn btn-p"
                     onClick={() => submitAll()}
-                    disabled={readyCount === 0 || !!pendingSubmission}
+                    disabled={readyCount === 0 || !!pendingSubmission || submitting}
                     style={{ opacity: readyCount === 0 ? 0.4 : 1 }}
                   >
-                    Submit {readyCount}/{rows.length} Game
-                    {rows.length !== 1 ? "s" : ""}
+                    {submissionMode ? (submitting ? "Sending…" : `Send ${readyCount}/${rows.length} for approval`) : `Submit ${readyCount}/${rows.length} Game${rows.length !== 1 ? "s" : ""}`}
                   </button>
                 );
               })()}
@@ -11466,8 +11534,6 @@ function AdvancedPanel({
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState([]);
   const [selected, setSelected] = useState(null);
-  const [auditRows, setAuditRows] = useState([]);
-  const [auditFilter, setAuditFilter] = useState("all");
   const [exportSeasonFilter, setExportSeasonFilter] = useState("current");
   const clientId = getClientId();
   const lastWriterId = state?._meta?.lastWriterId || "—";
@@ -11505,18 +11571,9 @@ function AdvancedPanel({
       .limit(25);
     if (!error) setHistory(data || []);
   }, []);
-  const loadAudit = useCallback(async () => {
-    const { data } = await supabase
-      .from("audit_log")
-      .select("id,action,actor_call_sign,target_type,target_id,details,created_at")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    setAuditRows(data || []);
-  }, []);
   useEffect(() => {
     loadHistory();
-    loadAudit();
-  }, [loadHistory, loadAudit]);
+  }, [loadHistory]);
   async function restoreState(row) {
     if (!row) return;
     setLoading(true);
@@ -11989,30 +12046,6 @@ function AdvancedPanel({
               </div>
             )}
           </div>
-          <div className="card-header" style={{ borderTop: "1px solid var(--b1)" }}>
-            <span className="card-title">Recent activity</span>
-            <div className="fac" style={{ gap: 6 }}>
-              <select className="inp inp-sm" value={auditFilter} onChange={(e) => setAuditFilter(e.target.value)} aria-label="Filter audit actions">
-                <option value="all">All actions</option>
-                {[...new Set(auditRows.map((row) => row.action).filter(Boolean))].map((action) => <option key={action} value={action}>{action}</option>)}
-              </select>
-              <button className="btn btn-g btn-sm" onClick={loadAudit}>Refresh</button>
-            </div>
-          </div>
-          <div className="audit-list" style={{ padding: "0 14px 14px", display: "grid", gap: 6 }}>
-            {auditRows.filter((row) => auditFilter === "all" || row.action === auditFilter).map((row) => {
-              const recoveryId = row.details?.recovery_id || row.details?.backup_id;
-              const backup = recoveryId ? history.find((entry) => String(entry.id) === String(recoveryId)) : null;
-              return <div className="audit-row" key={row.id} style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) auto", gap: 10, alignItems: "center", padding: "10px 12px", border: "1px solid var(--b1)", borderRadius: 8 }}>
-                <div>
-                  <strong>{row.action || "League change"}</strong>
-                  <div className="xs text-dd">{row.actor_call_sign || "System"}{row.target_id ? ` · ${row.target_type || "record"} ${row.target_id}` : ""} · {row.created_at ? new Date(row.created_at).toLocaleString("en-GB") : "—"}</div>
-                </div>
-                {backup ? <button className="btn btn-g btn-sm" onClick={() => setSelected(backup)}>View recovery</button> : <span className="xs text-dd">{recoveryId ? "Recovery unavailable" : "No recovery point"}</span>}
-              </div>;
-            })}
-            {!auditRows.length && <div className="xs text-dd">No audit events available.</div>}
-          </div>
         </div>
       </div>
     </div>
@@ -12171,6 +12204,9 @@ function ManageRolesPanel({ showToast }) {
   const [profiles, setProfiles] = useState([]);
   const [addUserId, setAddUserId] = useState("");
   const [memberBusy, setMemberBusy] = useState(null);
+  const [exceptionUserId, setExceptionUserId] = useState("");
+  const [draggedRoleId, setDraggedRoleId] = useState(null);
+  const [orderBusy, setOrderBusy] = useState(false);
 
   async function load() {
     setError("");
@@ -12199,6 +12235,14 @@ function ManageRolesPanel({ showToast }) {
     if (result.error) { showToast?.(result.error, "err"); return; }
     await load();
   }
+  async function changeException(userId, capabilityId, effect) {
+    const key = `${userId}:${capabilityId}`;
+    setMemberBusy(key);
+    const result = await setAuthzException(userId, capabilityId, effect || null);
+    setMemberBusy(null);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    await load();
+  }
   useEffect(() => {
     if (!model || !selectedId) return;
     const role = model.roles.find((item) => item.id === selectedId);
@@ -12213,7 +12257,24 @@ function ManageRolesPanel({ showToast }) {
     setBusy(false);
     if (result.error) { showToast?.(result.error, "err"); return; }
     showToast?.("Role permissions saved", "ok");
+    if (result.role?.id) setSelectedId(result.role.id);
     await load();
+  }
+  async function moveRole(roleId, targetIndex) {
+    const roles = [...(model?.roles || [])];
+    const sourceIndex = roles.findIndex((role) => role.id === roleId);
+    if (sourceIndex < 0 || targetIndex < 0 || targetIndex >= roles.length || sourceIndex === targetIndex) return;
+    const [role] = roles.splice(sourceIndex, 1);
+    roles.splice(targetIndex, 0, role);
+    setOrderBusy(true);
+    const result = await reorderAuthorizationRoles(roles.map((item) => item.id));
+    setOrderBusy(false);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    await load();
+  }
+  function addRole() {
+    setSelectedId(null);
+    setDraft({ id: null, name: "New role", rank: Math.max(0, (model.roles.at(-1)?.rank || 0) - 1), is_preset: false, capabilityIds: [] });
   }
   const grouped = useMemo(() => (model?.capabilities || []).reduce((groups, item) => {
     const key = item.category || "Other";
@@ -12222,16 +12283,16 @@ function ManageRolesPanel({ showToast }) {
   }, {}), [model]);
 
   return <div className="card roles-panel">
-    <div className="card-header"><div><span className="card-title">Roles &amp; permissions</span><p className="xs text-dd">Permissions are assigned to roles and enforced by hierarchy. Individual exceptions belong on an account.</p></div></div>
+    <div className="card-header"><div><span className="card-title">Roles &amp; permissions</span><p className="xs text-dd">Position 1 has the most access. A permission never lets a role manage someone above it.</p></div><button className="btn btn-p btn-sm" onClick={addRole} disabled={!model}>Add role</button></div>
     {error && <div className="msg msg-e role-error"><span>{isPermissionError(error) ? "Access denied — role management permission required." : error}</span><button className="btn btn-sm" onClick={load}>Retry</button></div>}
     {!model && !error && <div className="roles-loading xs text-dd">Loading role policy…</div>}
     {model && <div className="roles-workspace">
-      <div className="roles-list" aria-label="Roles">
-        {model.roles.map((role) => <button key={role.id} className="role-choice" aria-current={role.id === selectedId ? "true" : undefined} onClick={() => setSelectedId(role.id)}><span>{role.name}</span><small>Rank {role.rank}{role.is_preset ? " · preset" : ""}</small></button>)}
+      <div className="roles-list" aria-label="Roles, ordered by access">
+        {model.roles.map((role, index) => <div key={role.id} className="role-choice-row" draggable={!orderBusy} onDragStart={(event) => { setDraggedRoleId(role.id); event.dataTransfer.effectAllowed = "move"; }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (draggedRoleId) moveRole(draggedRoleId, index); setDraggedRoleId(null); }} onDragEnd={() => setDraggedRoleId(null)}><button className="role-choice" aria-current={role.id === selectedId ? "true" : undefined} onClick={() => setSelectedId(role.id)}><span>{role.name}</span><small>#{index + 1}{index === 0 ? " · highest" : ""}{role.is_preset ? " · preset" : ""}</small></button><span className="role-order-buttons"><button type="button" className="btn btn-g btn-sm" aria-label={`Move ${role.name} up`} disabled={orderBusy || index === 0} onClick={() => moveRole(role.id, index - 1)}>↑</button><button type="button" className="btn btn-g btn-sm" aria-label={`Move ${role.name} down`} disabled={orderBusy || index === model.roles.length - 1} onClick={() => moveRole(role.id, index + 1)}>↓</button></span></div>)}
       </div>
       {draft && <div className="role-editor">
-        <div className="role-editor-head"><div><h3>{draft.name}</h3><p className="xs text-dd">Higher ranks can manage lower ranks. Keep sensitive permissions limited.</p></div><button className="btn btn-p btn-sm" onClick={save} disabled={busy}>{busy ? "Saving…" : "Save changes"}</button></div>
-        <div className="role-fields"><label className="field"><span className="lbl">Role name</span><input className="inp" value={draft.name} disabled={draft.is_preset} onChange={(e) => setDraft({ ...draft, name: e.target.value })}/></label><label className="field"><span className="lbl">Hierarchy rank</span><input className="inp" type="number" min="0" max="10000" value={draft.rank} onChange={(e) => setDraft({ ...draft, rank: e.target.value })}/></label></div>
+        <div className="role-editor-head"><div><h3>{draft.name}</h3><p className="xs text-dd">Drag a role or use the arrows to set its authority position.</p></div><button className="btn btn-p btn-sm" onClick={save} disabled={busy}>{busy ? "Saving…" : "Save changes"}</button></div>
+        <div className="role-fields"><label className="field"><span className="lbl">Role name</span><input className="inp" value={draft.name} disabled={draft.is_preset} onChange={(e) => setDraft({ ...draft, name: e.target.value })}/></label></div>
         <div className="capability-groups">{Object.entries(grouped).map(([category, capabilities]) => <fieldset key={category} className="capability-group"><legend>{category}</legend>{capabilities.map((capability) => <label key={capability.id} className="capability-toggle"><input type="checkbox" checked={draft.capabilityIds.includes(capability.id)} onChange={(e) => setDraft({ ...draft, capabilityIds: e.target.checked ? [...draft.capabilityIds, capability.id] : draft.capabilityIds.filter((id) => id !== capability.id) })}/><span><strong>{AUTHZ_CAPABILITY_LABELS[capability.id] || capability.id}</strong><small>{capability.description}</small></span></label>)}</fieldset>)}</div>
 
         <div className="role-members mt16">
@@ -12260,6 +12321,18 @@ function ManageRolesPanel({ showToast }) {
             )}
           </div>
         </div>
+        <div className="role-members">
+          <div className="card-header"><span className="card-title">Account exceptions</span><p className="xs text-dd">An explicit Allow or Deny overrides role permissions. The server checks account hierarchy.</p></div>
+          <select className="inp mt8" value={exceptionUserId} onChange={(e) => setExceptionUserId(e.target.value)}>
+            <option value="">Choose an account…</option>
+            {profiles.map((p) => <option key={p.user_id} value={p.user_id}>{p.username}</option>)}
+          </select>
+          {exceptionUserId && <div className="stack mt8">{model.capabilities.map((capability) => {
+            const exception = model.exceptions.find((item) => item.user_id === exceptionUserId && item.capability_id === capability.id);
+            const key = `${exceptionUserId}:${capability.id}`;
+            return <label className="capability-toggle" key={capability.id}><span><strong>{AUTHZ_CAPABILITY_LABELS[capability.id] || capability.id}</strong><small>{capability.description}</small></span><select className="inp inp-sm" aria-label={`${capability.id} exception`} value={exception?.effect || ""} disabled={memberBusy === key} onChange={(e) => changeException(exceptionUserId, capability.id, e.target.value)}><option value="">Inherit</option><option value="ALLOW">Allow</option><option value="DENY">Deny</option></select></label>;
+          })}</div>}
+        </div>
       </div>}
     </div>}
   </div>;
@@ -12274,12 +12347,19 @@ const AUDIT_ACTION_LABELS = {
   set_authz_exception: "Exception set",
   admin_save_authz_role: "Role definition saved",
   review_profile_request: "Request reviewed",
+  request_profile_link: "Profile requested",
+  submit_game: "Game submitted",
+  review_game_submission: "Game submission reviewed",
+  set_profile_customization: "Profile updated",
+  save_authz_role: "Role definition saved",
+  reorder_authz_roles: "Roles reordered",
   update_state: "League state updated",
   restore_state: "State restored",
+  restore_audit_change: "Change reverted",
   hard_reset: "Leaderboard reset",
 };
 
-function AuditLogPanel({ showToast }) {
+function AuditLogPanel({ showToast, players = [], state, onRestored }) {
   const [rows, setRows] = useState(null);
   const [error, setError] = useState("");
   const [actionFilter, setActionFilter] = useState("");
@@ -12287,6 +12367,8 @@ function AuditLogPanel({ showToast }) {
   const [actorFilter, setActorFilter] = useState("");
   const [since, setSince] = useState("");
   const [expandedId, setExpandedId] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [eventActions, setEventActions] = useState({});
 
   async function load() {
     setError("");
@@ -12300,16 +12382,76 @@ function AuditLogPanel({ showToast }) {
     setRows(result.rows);
   }
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { listAuditActors().then((result) => { if (!result.error) setAccounts(result.profiles || []); }); }, []);
+
+  function describe(row) {
+    const details = row.details || {};
+    const account = (id) => accounts.find((item) => item.user_id === id)?.username || "account";
+    const player = (id) => players.find((item) => item.id === id)?.name || id || "player";
+    if (row.action === "submit_game") {
+      const game = details.payload || {};
+      const side = (ids = []) => ids.map(player).join(" & ");
+      const cards = Object.values(game.penalties || {}).reduce((count, penalty) => count + (penalty.yellow || 0) + (penalty.red || 0), 0);
+      return `submitted ${side(game.sideA)} ${game.scoreA ?? "?"}–${game.scoreB ?? "?"} ${side(game.sideB)}${cards ? ` · ${cards} disciplinary card${cards === 1 ? "" : "s"} noted` : ""}`;
+    }
+    if (row.action === "review_game_submission") {
+      const game = details.payload || {};
+      const cards = Object.values(game.penalties || {}).reduce((count, penalty) => count + (penalty.yellow || 0) + (penalty.red || 0), 0);
+      return `${details.status || "reviewed"} ${sideNames(game.sideA, player)} ${game.scoreA ?? "?"}–${game.scoreB ?? "?"} ${sideNames(game.sideB, player)}${cards ? ` · ${cards} disciplinary card${cards === 1 ? "" : "s"} noted` : ""}`;
+    }
+    if (row.action === "request_profile_link") return `requested ${details.request_type === "onboarding_creation" ? `new player ${details.canonical_name || ""}` : `link to ${player(details.player_id)}`}`;
+    if (row.action === "review_profile_request") return `${details.status || "reviewed"} ${details.request_type === "onboarding_creation" ? `new-player request ${details.canonical_name || ""}` : `claim for ${player(details.player_id)}`}`;
+    if (row.action === "create_account") return `created @${details.username || "account"} (${details.role || "player"})`;
+    if (row.action === "admin_delete_profile") return `deleted @${details.username || "account"} (${details.role || "role unknown"})`;
+    if (row.action === "admin_update_profile") return `updated @${account(row.target_id)}: ${details.before_role || "role"} → ${details.role || "unchanged"}${details.active !== details.before_active ? details.active ? ", reactivated" : ", deactivated" : ""}`;
+    if (["assign_authz_role", "revoke_authz_role"].includes(row.action)) return `${row.action === "assign_authz_role" ? "assigned" : "removed"} ${details.role_name || "role"} ${row.action === "assign_authz_role" ? "to" : "from"} @${account(row.target_id)}`;
+    if (row.action === "set_authz_exception") return `${details.effect || "cleared"} ${details.capability_id || "permission"} for @${account(row.target_id)}`;
+    if (["save_authz_role", "admin_save_authz_role"].includes(row.action)) return `updated ${details.name || "role"} permissions`;
+    if (row.action === "reorder_authz_roles") return `changed the order of ${details.after?.length || "several"} roles`;
+    if (row.action === "set_profile_customization") { const profile = details.after || details; return `updated player profile to ${profile.nickname || "no nickname"} with ${profile.accent || "default"} accent`; }
+    if (row.action === "update_state") {
+      const gameLabel = (game) => `${sideNames(game.sideA, player)} ${game.scoreA}–${game.scoreB} ${sideNames(game.sideB, player)}`;
+      const changes = [];
+      if (details.added_games?.length) changes.push(`logged ${details.added_games.slice(0, 2).map(gameLabel).join("; ")}${details.added_games.length > 2 ? ` +${details.added_games.length - 2} games` : ""}`);
+      if (details.removed_games?.length) changes.push(`removed ${details.removed_games.slice(0, 2).map(gameLabel).join("; ")}${details.removed_games.length > 2 ? ` +${details.removed_games.length - 2} games` : ""}`);
+      if (details.changed_games?.length) changes.push(`corrected ${details.changed_games.slice(0, 2).map((game) => `${gameLabel(game.before)} → ${gameLabel(game.after)}`).join("; ")}`);
+      return changes.join(" · ") || "updated league settings";
+    }
+    if (row.action === "restore_audit_change") return `reverted ${AUDIT_ACTION_LABELS[details.reverted_action] || details.reverted_action || "a change"}`;
+    return details.status ? `${AUDIT_ACTION_LABELS[row.action] || row.action}: ${details.status}` : (AUDIT_ACTION_LABELS[row.action] || row.action);
+  }
 
   const actionOptions = useMemo(() => Object.keys(AUDIT_ACTION_LABELS), []);
   const targetOptions = useMemo(() => [...new Set((rows || []).map((r) => r.target_type).filter(Boolean))], [rows]);
+  const groups = useMemo(() => (rows || []).reduce((result, row) => {
+    const actorId = row.actor_user_id || row.actor_call_sign || "system";
+    const timestamp = Date.parse(row.created_at || "") || 0;
+    let group = result.at(-1);
+    if (!group || group.actorId !== actorId || Math.abs(group.timestamp - timestamp) > 5 * 60 * 1000) {
+      group = { id: row.id, actorId, actor: row.actor_call_sign || "System", timestamp, rows: [] };
+      result.push(group);
+    }
+    group.rows.push(row);
+    return result;
+  }, []), [rows]);
+
+  async function runEventAction(row) {
+    const action = eventActions[row.id];
+    if (action === "view") { setExpandedId(row.id); return; }
+    if (action !== "revert" || !row.details?.recovery_id) return;
+    if (!window.confirm("Restore the league to the exact state before this change? Any later league changes will also be undone.")) return;
+    const result = await restoreAuditChange(row.id, state?._v || 0);
+    if (result.error) { showToast?.(result.error, "err"); return; }
+    onRestored?.(result.state);
+    showToast?.("League restored to before this change", "ok");
+    load();
+  }
 
   return (
-    <div className="card audit-panel">
-      <div className="card-header">
-        <span className="card-title">Audit log</span>
-        <p className="xs text-dd">Every attributable admin/league change, newest first.</p>
-      </div>
+    <details className="card audit-panel">
+      <summary className="audit-panel-summary"><span className="card-title">Audit log</span><span className="xs text-dd">{rows?.length ?? "…"} events · grouped by user and 5-minute activity</span><span className="disclosure-chevron" aria-hidden="true">›</span></summary>
+      <div className="audit-panel-content">
+      <div className="xs text-dd audit-intro">Each group expands into its recorded changes. Revert is available only where an exact recovery point exists.</div>
       <div className="audit-filters">
         <select className="inp inp-sm" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)}>
           <option value="">All actions</option>
@@ -12327,34 +12469,31 @@ function AuditLogPanel({ showToast }) {
       <div className="audit-rows">
         {rows === null && <div className="xs text-dd audit-empty">Loading…</div>}
         {rows && rows.length === 0 && !error && <div className="xs text-dd audit-empty">No matching events.</div>}
-        {(rows || []).map((row) => (
-          <div key={row.id} className="audit-entry">
-            <button className="audit-entry-summary" onClick={() => setExpandedId(expandedId === row.id ? null : row.id)} aria-expanded={expandedId === row.id}>
-              <span className="audit-actor">{row.actor_call_sign || "System"}</span>
-              <span className="audit-action-badge">{AUDIT_ACTION_LABELS[row.action] || row.action}</span>
-              <span className="audit-target">{row.target_id ? `${row.target_type || "record"} · ${row.target_id}` : "—"}</span>
-              <span className="xs text-dd audit-time">{row.created_at ? new Date(row.created_at).toLocaleString("en-GB") : "—"}</span>
-            </button>
-            {expandedId === row.id && (
-              <div className="audit-entry-detail">
-                <div className="xs text-dd">Actor role: {row.actor_role || "—"}</div>
-                <pre className="audit-details-json">{row.details ? JSON.stringify(row.details, null, 2) : "No additional details recorded."}</pre>
-              </div>
-            )}
-          </div>
-        ))}
+        {groups.map((group) => {
+          const latest = group.rows[0];
+          const summary = group.rows.length === 1 ? describe(latest) : `${describe(latest)} + ${group.rows.length - 1} more actions`;
+          const actorAvatar = accounts.find((profile) => profile.user_id === group.actorId)?.avatarUrl;
+          return <details key={group.id} className="audit-activity">
+            <summary className="audit-activity-summary"><span className="audit-avatar" aria-hidden="true">{actorAvatar ? <img src={actorAvatar} alt="" /> : group.actor.slice(0, 1).toUpperCase()}</span><span className="audit-activity-copy"><strong>{group.actor}</strong> {summary}<small>{new Date(group.timestamp).toLocaleString("en-GB")} · {group.rows.length} {group.rows.length === 1 ? "action" : "actions"}</small></span><span className="audit-chevron" aria-hidden="true">›</span></summary>
+            <div className="audit-activity-events">{group.rows.map((row) => <div key={row.id} className="audit-event"><div className="audit-event-copy"><span className="audit-action-badge">{AUDIT_ACTION_LABELS[row.action] || row.action}</span><strong>{describe(row)}</strong><small>{row.actor_role || "Account"} · {new Date(row.created_at).toLocaleString("en-GB")}</small></div><div className="audit-event-tools"><select className="inp inp-sm" aria-label={`Actions for ${AUDIT_ACTION_LABELS[row.action] || row.action}`} value={eventActions[row.id] || ""} onChange={(e) => setEventActions((current) => ({ ...current, [row.id]: e.target.value }))}><option value="">Event actions…</option><option value="view">View recorded details</option>{row.details?.recovery_id && <option value="revert">Revert to before change</option>}</select><button className="btn btn-g btn-sm" disabled={!eventActions[row.id]} onClick={() => runEventAction(row)}>Open</button></div><details className="audit-event-details" open={expandedId === row.id} onToggle={(event) => { if (event.currentTarget.open) setExpandedId(row.id); else if (expandedId === row.id) setExpandedId(null); }}><summary>Change details</summary><pre className="audit-details-json">{row.details ? JSON.stringify(row.details, null, 2) : "No additional details recorded."}</pre></details></div>)}</div>
+          </details>;
+        })}
       </div>
-    </div>
+      </div>
+    </details>
   );
 }
 
-function ProfileRequestsPanel({ showToast }) {
+function sideNames(ids = [], resolve) { return ids.map(resolve).join(" & "); }
+
+function ProfileRequestsPanel({ showToast, players = [] }) {
   const [requests, setRequests] = useState(null);
+  const [profiles, setProfiles] = useState([]);
   const [busy, setBusy] = useState(null);
-  const load = useCallback(async () => { const result = await listProfileRequests(); setRequests(result.error ? [] : result.requests); }, []);
+  const load = useCallback(async () => { const [result, accountResult] = await Promise.all([listProfileRequests(), listProfiles()]); setRequests(result.error ? [] : result.requests); if (!accountResult.error) setProfiles(accountResult.profiles || []); }, []);
   useEffect(() => { load(); }, [load]);
   async function review(request, status) { setBusy(request.id); const result = await reviewProfileRequest(request.id, status, request.player_id); setBusy(null); if (result.error) showToast?.(result.error, "err"); else { showToast?.(`Request ${status}`, "ok"); load(); } }
-  return <div className="card profile-requests"><div className="card-header"><div><span className="card-title">Pending profile requests</span><p className="xs text-dd">Claims and onboarding requests require staff review.</p></div><button className="btn btn-sm btn-g" onClick={load}>Refresh</button></div><div style={{padding:16}}>{requests === null && <div className="xs text-dd">Loading requests…</div>}{requests?.length === 0 && <div className="xs text-dd">No pending requests.</div>}{requests?.filter((r) => r.status === "pending").map((request) => <div className="request-row" key={request.id}><div><strong>{request.request_type === "onboarding_creation" ? "Onboarding creation" : "Profile claim"}</strong><div className="xs text-dd">{request.canonical_name || request.player_id || "No profile selected"}</div></div><div className="fac"><button className="btn btn-sm btn-p" disabled={busy===request.id} onClick={() => review(request, "approved")}>Approve</button><button className="btn btn-sm btn-d" disabled={busy===request.id} onClick={() => review(request, "rejected")}>Reject</button></div></div>)}</div></div>;
+  return <div className="card profile-requests"><div className="card-header"><div><span className="card-title">Pending profile requests</span><p className="xs text-dd">Claims and onboarding requests require staff review.</p></div><button className="btn btn-sm btn-g" onClick={load}>Refresh</button></div><div style={{padding:16}}>{requests === null && <div className="xs text-dd">Loading requests…</div>}{requests?.length === 0 && <div className="xs text-dd">No pending requests.</div>}{requests?.filter((r) => r.status === "pending").map((request) => { const claimant = profiles.find((p) => p.user_id === request.user_id)?.username || "Unknown account"; const player = players.find((p) => p.id === request.player_id)?.name; return <div className="request-row" key={request.id}><div><strong>{claimant} → {request.request_type === "onboarding_creation" ? "New player" : player || request.canonical_name || "Unknown player"}</strong><div className="xs text-dd">{request.request_type === "onboarding_creation" ? "Onboarding creation" : "Profile claim"}{request.canonical_name && request.request_type === "onboarding_creation" ? ` · ${request.canonical_name}` : ""}</div></div><div className="fac"><button className="btn btn-sm btn-p" disabled={busy===request.id} onClick={() => review(request, "approved")}>Approve</button><button className="btn btn-sm btn-d" disabled={busy===request.id} onClick={() => review(request, "rejected")}>Reject</button></div></div>;})}</div></div>;
 }
 
 function ManageLoginsPanel({ showToast, currentUserId }) {
@@ -12507,9 +12646,8 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
         )}
 
         <div className="card" style={{ marginTop: 12 }}>
-          <div className="card-header">
-            <span className="card-title">Existing Logins</span>
-          </div>
+          <details className="existing-logins">
+          <summary className="card-header"><span className="card-title">Existing Logins</span><span className="xs text-dd">{profiles?.length ?? "…"} accounts</span><span className="disclosure-chevron" aria-hidden="true">›</span></summary>
           <div style={{ padding: 16 }}>
             <div className="xs text-dd" style={{ marginBottom: 12 }}>
               Change a role, or deactivate a login (blocks sign-in immediately
@@ -12679,6 +12817,7 @@ function ManageLoginsPanel({ showToast, currentUserId }) {
               </>
             )}
           </div>
+          </details>
         </div>
       </div>
     </div>
@@ -12776,12 +12915,41 @@ export default function App() {
 
   const [state, setState] = useState(SEED);
   const [adminProfile, setAdminProfile] = useState(null); // signed-in account profile
+  const [publicProfiles, setPublicProfiles] = useState({});
   const isStaff = ["referee", "gameadmin", "sysadmin"].includes(adminProfile?.role);
   const isAdmin = isStaff;
   useEffect(() => {
     restoreSession().then((p) => {
       if (p) setAdminProfile(p);
     });
+  }, []);
+  useEffect(() => {
+    let live = true;
+    const load = async () => {
+      const result = await listPublicPlayerCustomizations();
+      if (result.error || !live) return;
+      const rows = {};
+      result.profiles.forEach((row) => {
+        rows[row.player_id] = {
+          displayNickname: row.display_nickname,
+          accent: PROFILE_ACCENT_COLORS[row.accent] || null,
+          avatarUrl: row.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(row.avatar_path).data.publicUrl : null,
+        };
+      });
+      setPublicProfiles(rows);
+    };
+    const refresh = (event) => {
+      const profile = event.detail;
+      if (profile?.player_id) setPublicProfiles((current) => ({ ...current, [profile.player_id]: {
+        ...current[profile.player_id], displayNickname: profile.display_nickname,
+        accent: PROFILE_ACCENT_COLORS[profile.accent] || null,
+        avatarUrl: profile.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(profile.avatar_path).data.publicUrl : null,
+      } }));
+      load();
+    };
+    load();
+    window.addEventListener("ft-public-player-customization", refresh);
+    return () => { live = false; window.removeEventListener("ft-public-player-customization", refresh); };
   }, []);
   const {
     view: tab,
@@ -13212,6 +13380,7 @@ export default function App() {
                       setProfileSeasonId(getCurrentSeason(state)?.id || "");
                     }}
                     activePlayerId={adminProfile?.player_id || state.currentUserPlayerId || (typeof localStorage !== "undefined" ? localStorage.getItem("ft_player_id") : null)}
+                    publicProfiles={publicProfiles}
                   />
                 )}
               </section>
@@ -13363,7 +13532,7 @@ export default function App() {
                             {adminTab === "diagnostics" && (
                               <SyncTestPanel {...commonProps} />
                             )}
-                            {adminTab === "access" && adminProfile.role === "sysadmin" && <div className="access-control-stack"><ManageLoginsPanel showToast={showToast} currentUserId={adminProfile.user_id} /><ProfileRequestsPanel showToast={showToast} /><ManageRolesPanel showToast={showToast} /><AuditLogPanel showToast={showToast} /></div>}
+                            {adminTab === "access" && adminProfile.role === "sysadmin" && <div className="access-control-stack"><ManageLoginsPanel showToast={showToast} currentUserId={adminProfile.user_id} /><ProfileRequestsPanel showToast={showToast} players={state.players} /><SubmissionReviewPanel showToast={showToast} players={state.players} /><ManageRolesPanel showToast={showToast} /><AuditLogPanel showToast={showToast} players={state.players} state={state} onRestored={(next) => { isRemoteUpdate.current = true; setState(normaliseState(next)); }} /></div>}
                           </div>
                         </div>
                       </div>
@@ -13411,17 +13580,17 @@ export default function App() {
         )}
         {showAccountWorkspace && adminProfile && (
           <Modal large onClose={() => setShowAccountWorkspace(false)}>
-            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowAccountWorkspace(false); }} />
+            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} onProfileUpdated={setAdminProfile} onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowAccountWorkspace(false); }} />
           </Modal>
         )}
         {showGameEntry && adminProfile && !isStaff && (
-          <Modal large onClose={() => setShowGameEntry(false)}>
-            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} showSubmit onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowGameEntry(false); }} />
+          <Modal large variant="player-game-entry" onClose={() => setShowGameEntry(false)}>
+            <AccountWorkspace profile={adminProfile} state={state} showToast={showToast} onProfileUpdated={setAdminProfile} showSubmit renderGameLogger={({ playerId, onSubmitGame }) => <div className="log-view player-submission-log"><LogView {...commonProps} active={showGameEntry} syncStatus={syncStatus} submissionMode submissionPlayerId={playerId} onSubmitGame={onSubmitGame} /></div>} onSignOut={() => { signOutAdmin(); setAdminProfile(null); setShowGameEntry(false); }} />
           </Modal>
         )}
         {currentSelPlayer && !editPlayer && (
           <PlayerProfile
-            player={currentSelPlayer}
+            player={{ ...currentSelPlayer, ...(publicProfiles[currentSelPlayer.id] || {}) }}
             state={state}
             setState={setState}
             showToast={showToast}

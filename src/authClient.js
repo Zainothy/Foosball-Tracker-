@@ -66,7 +66,7 @@ async function fetchActiveProfile() {
   if (!userData?.user) return null;
   let { data, error } = await supabase
     .from("profiles")
-    .select("user_id, username, role, call_sign, player_id, active, display_nickname, accent")
+    .select("user_id, username, role, call_sign, player_id, active, display_nickname, accent, avatar_path")
     .eq("user_id", userData.user.id).maybeSingle();
   if (error) {
     // Older deployments may not have the player_id column yet. Keep login
@@ -90,6 +90,11 @@ async function fetchActiveProfile() {
   }
   if (!data.active) return null;
   return data; // { user_id, username, role, call_sign, active }
+}
+
+export async function refreshAccountProfile() {
+  try { return { profile: await fetchActiveProfile() }; }
+  catch (error) { return { error: error.message || "Unable to refresh account" }; }
 }
 
 // Fire-and-forget audit logging. Server derives actor identity from the JWT --
@@ -119,7 +124,12 @@ export async function listProfiles() {
     .select("user_id, username, role, call_sign, active, created_at")
     .order("created_at", { ascending: false });
   if (error) return { error: error.message };
-  return { profiles: data };
+  return { profiles: data || [] };
+}
+
+export async function listAuditActors() {
+  const { data, error } = await supabase.from("profiles").select("user_id,username,avatar_path");
+  return error ? { error: error.message } : { profiles: (data || []).map((profile) => ({ ...profile, avatarUrl: profile.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(profile.avatar_path).data.publicUrl : null })) };
 }
 
 // Sysadmin-only. Changes role and/or active status on an existing account
@@ -149,19 +159,21 @@ export async function reviewProfileRequest(id, status, playerId = null) {
 // Authorization catalogue reads are kept in one place so the admin workspace
 // can explain the current policy without duplicating Supabase query details.
 export async function listAuthorizationModel() {
-  const [roles, capabilities, grants, members] = await Promise.all([
+  const [roles, capabilities, grants, members, exceptions] = await Promise.all([
     supabase.from("authz_roles").select("id, name, rank, is_preset, active").eq("active", true).order("rank", { ascending: false }),
     supabase.from("authz_capabilities").select("id, description, category").order("category").order("id"),
     supabase.from("authz_role_capabilities").select("role_id, capability_id"),
     supabase.from("authz_user_roles").select("user_id, role_id"),
+    supabase.from("authz_user_exceptions").select("user_id, capability_id, effect"),
   ]);
-  const error = roles.error || capabilities.error || grants.error || members.error;
+  const error = roles.error || capabilities.error || grants.error || members.error || exceptions.error;
   if (error) return { error: error.message };
   return {
     roles: roles.data || [],
     capabilities: capabilities.data || [],
     grants: grants.data || [],
     members: members.data || [],
+    exceptions: exceptions.data || [],
   };
 }
 
@@ -182,15 +194,20 @@ export async function setAuthzException(userId, capabilityId, effect) {
 }
 
 export const PROFILE_ACCENTS = ["amber", "mint", "coral", "violet", "sky", "gold"];
-export async function setProfileCustomization(nickname, accent) {
-  const { data, error } = await supabase.rpc("set_own_profile_customization", { p_nickname: nickname || null, p_accent: accent || null });
+export async function setProfileCustomization(nickname, accent, avatarPath = null) {
+  const { data, error } = await supabase.rpc("set_own_profile_customization", { p_nickname: nickname || null, p_accent: accent || null, p_avatar_path: avatarPath });
   return error ? { error: error.message } : { profile: data };
+}
+
+export async function listPublicPlayerCustomizations() {
+  const { data, error } = await supabase.rpc("list_public_player_customizations");
+  return error ? { error: error.message } : { profiles: data || [] };
 }
 
 // Discord-style audit explorer. Filters are applied server-side so the
 // 200-row cap doesn't silently hide older matches.
 export async function listAuditLog({ action, targetType, actorCallSign, since, until } = {}) {
-  let query = supabase.from("audit_log").select("id, actor_call_sign, actor_role, action, target_type, target_id, details, created_at").order("created_at", { ascending: false }).limit(200);
+  let query = supabase.from("audit_log").select("id, actor_user_id, actor_call_sign, actor_role, action, target_type, target_id, details, created_at").order("created_at", { ascending: false }).limit(200);
   if (action) query = query.eq("action", action);
   if (targetType) query = query.eq("target_type", targetType);
   if (actorCallSign) query = query.ilike("actor_call_sign", `%${actorCallSign}%`);
@@ -213,49 +230,43 @@ export async function saveAuthorizationRole(role, capabilityIds) {
   return { role: data };
 }
 
+export async function reorderAuthorizationRoles(roleIds) {
+  const { error } = await supabase.rpc("admin_reorder_authz_roles", { p_role_ids: roleIds });
+  return error ? { error: error.message } : { ok: true };
+}
+
+export async function restoreAuditChange(auditId, expectedVersion) {
+  const { data, error } = await supabase.rpc("restore_audit_change", { p_audit_id: auditId, p_expected_v: expectedVersion });
+  return error ? { error: error.message } : data ? { state: data } : { error: "The league changed. Refresh the audit log and try again." };
+}
+
 // Sysadmin-only. Calls the create-account Edge Function.
 export async function createAccount(username, role) {
-  const { data: sessionData } = await supabase.auth.getSession();
-  const token = sessionData?.session?.access_token;
-  if (!token) return { error: "Not authenticated" };
-
-  const res = await fetch(
-    `${supabase.supabaseUrl}/functions/v1/create-account`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ username, role }),
-    },
-  );
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { error: body.error || "Account creation failed" };
-  return {
-    username: body.username,
-    passphrase: body.passphrase,
-    callSign: body.call_sign,
-    role: body.role,
-  };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (!token) return { error: "Not authenticated" };
+    const res = await fetch(`${supabase.supabaseUrl}/functions/v1/create-account`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ username, role }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: body.error || `Account creation failed (${res.status})` };
+    return { username: body.username, passphrase: body.passphrase, callSign: body.call_sign, role: body.role };
+  } catch (error) { return { error: error.message || "Account creation request failed" }; }
 }
 
 export async function deleteAccount(userId) {
-  const { data: sessionData } = await supabase.auth.getSession();
-  const token = sessionData?.session?.access_token;
-  if (!token) return { error: "Not authenticated" };
-
-  const res = await fetch(
-    `${supabase.supabaseUrl}/functions/v1/delete-account`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ user_id: userId }),
-    },
-  );
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) return { error: body.error || "Account deletion failed" };
-  return { ok: true };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (!token) return { error: "Not authenticated" };
+    const res = await fetch(`${supabase.supabaseUrl}/functions/v1/delete-account`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ user_id: userId }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: body.error || `Account deletion failed (${res.status})` };
+    return { ok: true };
+  } catch (error) { return { error: error.message || "Account deletion request failed" }; }
 }
 
 export async function registerAccount(username, password) {
@@ -282,6 +293,11 @@ export async function createProfileRequest(request) {
   return error ? { error: error.message } : { request: data };
 }
 
+export async function listMyProfileRequests() {
+  const { data, error } = await supabase.from("profile_requests").select("id, request_type, player_id, canonical_name, status, created_at, reviewed_at").order("created_at", { ascending: false });
+  return error ? { error: error.message } : { requests: data || [] };
+}
+
 export async function createGameSubmission(payload) {
   const { data, error } = await supabase.from("game_submissions").insert({
     payload,
@@ -298,6 +314,15 @@ export async function listGameSubmissions() {
 
 export async function reviewGameSubmission(id, status) {
   if (!id || !["approved", "rejected"].includes(status)) return { error: "Invalid review" };
-  const { data, error } = await supabase.rpc("review_game_submission", { p_submission_id: id, p_status: status });
-  return error ? { error: error.message } : { submission: data };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (!token) return { error: "Not authenticated" };
+    const response = await fetch(`${supabase.supabaseUrl}/functions/v1/review-game-submission`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ submission_id: id, status }),
+    });
+    const result = await response.json().catch(() => ({}));
+    return response.ok ? result : { error: result.error || `Review failed (${response.status})` };
+  } catch (error) { return { error: error.message || "Review request failed" }; }
 }

@@ -17,8 +17,6 @@ function corsHeaders(origin: string | null) {
   };
 }
 
-const ROLE_RANK: Record<string, number> = { player: 0, referee: 1, gameadmin: 2, sysadmin: 3 };
-
 Deno.serve(async (req) => {
   const origin = req.headers.get("origin");
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders(origin) });
@@ -39,8 +37,9 @@ Deno.serve(async (req) => {
 
     const { data: callerProfile, error: profileErr } = await admin
       .from("profiles").select("username, role, active, call_sign").eq("user_id", user.id).single();
-    if (profileErr || !callerProfile?.active || callerProfile.role !== "sysadmin") {
-      return new Response(JSON.stringify({ error: "Only an active sysadmin can delete accounts" }), { status: 403, headers: { ...corsHeaders(origin), "Content-Type": "application/json" } });
+    const { data: canManageAccounts } = await callerClient.rpc("has_capability", { p_capability: "roster:manage_access" });
+    if (profileErr || !callerProfile?.active || !canManageAccounts) {
+      return new Response(JSON.stringify({ error: "Active account management permission required" }), { status: 403, headers: { ...corsHeaders(origin), "Content-Type": "application/json" } });
     }
 
     const body = await req.json().catch(() => ({}));
@@ -57,8 +56,23 @@ Deno.serve(async (req) => {
     if (targetErr || !targetProfile) {
       return new Response(JSON.stringify({ error: "Account not found" }), { status: 404, headers: { ...corsHeaders(origin), "Content-Type": "application/json" } });
     }
-    if ((ROLE_RANK[callerProfile.role] ?? 0) <= (ROLE_RANK[targetProfile.role] ?? 0)) {
+    const [{ data: callerRank }, { data: targetRank }] = await Promise.all([
+      callerClient.rpc("authz_effective_rank", { p_user_id: user.id }),
+      callerClient.rpc("authz_effective_rank", { p_user_id: targetUserId }),
+    ]);
+    if (Number(callerRank) <= Number(targetRank)) {
       return new Response(JSON.stringify({ error: "You must strictly outrank the target account" }), { status: 403, headers: { ...corsHeaders(origin), "Content-Type": "application/json" } });
+    }
+
+    const snapshots = await Promise.all([
+      admin.from("game_submissions").update({ submitter_username: targetProfile.username ?? targetProfile.call_sign }).eq("submitter_id", targetUserId),
+      admin.from("game_submissions").update({ reviewer_username: targetProfile.username ?? targetProfile.call_sign }).eq("reviewed_by", targetUserId),
+      admin.from("profile_requests").update({ requester_username: targetProfile.username ?? targetProfile.call_sign }).eq("user_id", targetUserId),
+      admin.from("profile_requests").update({ reviewer_username: targetProfile.username ?? targetProfile.call_sign }).eq("reviewed_by", targetUserId),
+    ]);
+    const snapshotError = snapshots.find((result) => result.error)?.error;
+    if (snapshotError) {
+      return new Response(JSON.stringify({ error: `Account history could not be preserved: ${snapshotError.message}` }), { status: 500, headers: { ...corsHeaders(origin), "Content-Type": "application/json" } });
     }
 
     const { error: deleteErr } = await admin.auth.admin.deleteUser(targetUserId);
