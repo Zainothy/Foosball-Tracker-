@@ -50,6 +50,11 @@ import {
 const SYNC_DEBUG = true;
 const BACKUP_MIN_INTERVAL_MS = 10 * 60 * 1000;
 const PROFILE_ACCENT_COLORS = { amber: "#e8b84a", mint: "#7cd9a5", coral: "#e08a72", violet: "#a78bd9", sky: "#6fb8d9", gold: "#d4af37" };
+const publicProfileOverrides = (profile) => ({
+  ...(profile.display_nickname ? { displayNickname: profile.display_nickname } : {}),
+  ...(PROFILE_ACCENT_COLORS[profile.accent] ? { accent: PROFILE_ACCENT_COLORS[profile.accent] } : {}),
+  ...(profile.avatar_path ? { avatarUrl: supabase.storage.from("player-avatars").getPublicUrl(profile.avatar_path).data.publicUrl } : {}),
+});
 const BACKUP_RETENTION_DAYS = 30;
 const BACKUP_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const CLIENT_ID_KEY = "ft_client_id";
@@ -12929,21 +12934,13 @@ export default function App() {
       if (result.error || !live) return;
       const rows = {};
       result.profiles.forEach((row) => {
-        rows[row.player_id] = {
-          displayNickname: row.display_nickname,
-          accent: PROFILE_ACCENT_COLORS[row.accent] || null,
-          avatarUrl: row.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(row.avatar_path).data.publicUrl : null,
-        };
+        rows[row.player_id] = publicProfileOverrides(row);
       });
       setPublicProfiles(rows);
     };
     const refresh = (event) => {
       const profile = event.detail;
-      if (profile?.player_id) setPublicProfiles((current) => ({ ...current, [profile.player_id]: {
-        ...current[profile.player_id], displayNickname: profile.display_nickname,
-        accent: PROFILE_ACCENT_COLORS[profile.accent] || null,
-        avatarUrl: profile.avatar_path ? supabase.storage.from("player-avatars").getPublicUrl(profile.avatar_path).data.publicUrl : null,
-      } }));
+      if (profile?.player_id) setPublicProfiles((current) => ({ ...current, [profile.player_id]: publicProfileOverrides(profile) }));
       load();
     };
     load();
